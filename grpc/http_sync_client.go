@@ -1,52 +1,72 @@
 package grpc2
 
+// http_sync_client.go — cliente HTTP(S) del POS contra ERPGo.
+//
+// Todas las llamadas comparten cabeceras (X-API-Key, X-Terminal-ID,
+// X-POS-Tenant) y el mismo http.Client, que lleva el TLS configurado en
+// config.BuildTLSConfig (CA propia o, en LAN de laboratorio, InsecureSkipVerify).
+//
+// Los errores se devuelven con el cuerpo del servidor recortado: en una caja sin
+// técnico, el mensaje del ERP es la única pista de por qué no sube la cola.
+
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
+
+// Options agrupa lo que necesita el cliente para hablar con el ERP.
+type Options struct {
+	BaseURL    string
+	APIKey     string
+	Tenant     string
+	TerminalID string
+	Timeout    time.Duration
+	TLSConfig  *tls.Config
+}
 
 // HTTPClient implementa SyncClient usando HTTP REST directo.
 type HTTPClient struct {
 	mu         sync.RWMutex
 	baseURL    string
 	apiKey     string
+	tenant     string
 	terminalID string
+	timeout    time.Duration
 	httpClient *http.Client
 	closed     bool
 }
 
-// apiURLHttp construye URL completa desde base, manejando scheme.
-func apiURLHttp(baseURL, path string) string {
-	base := strings.TrimRight(baseURL, "/")
-	if len(base) > 7 && base[:7] == "http://" {
-		// ok
-	} else if len(base) > 8 && base[:8] == "https://" {
-		// ok
-	} else {
-		base = "http://" + base
+// NewHTTPClient crea un cliente HTTP con la configuración dada.
+func NewHTTPClient(opts Options) (*HTTPClient, error) {
+	if strings.TrimSpace(opts.BaseURL) == "" {
+		return nil, errors.New("serverURL cannot be empty")
 	}
-	return fmt.Sprintf("%s%s", base, path)
-}
-
-// NewHTTPClient crea un nuevo cliente HTTP.
-func NewHTTPClient(baseURL, apiKey, terminalID string) (*HTTPClient, error) {
-	if baseURL == "" {
-		return nil, errors.New("baseURL cannot be empty")
-	}
-	if apiKey == "" {
+	if strings.TrimSpace(opts.APIKey) == "" {
 		return nil, errors.New("apiKey cannot be empty")
 	}
-	if terminalID == "" {
+	if strings.TrimSpace(opts.TerminalID) == "" {
 		return nil, errors.New("terminalID cannot be empty")
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 25 * time.Second
+	}
+
+	tlsCfg := opts.TLSConfig
+	if tlsCfg == nil {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 
 	transport := &http.Transport{
@@ -58,36 +78,46 @@ func NewHTTPClient(baseURL, apiKey, terminalID string) (*HTTPClient, error) {
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:     tlsCfg,
+		ForceAttemptHTTP2:   true,
 	}
 
 	c := &HTTPClient{
-		baseURL:    baseURL,
-		apiKey:     apiKey,
-		terminalID: terminalID,
+		baseURL:    strings.TrimRight(opts.BaseURL, "/"),
+		apiKey:     opts.APIKey,
+		tenant:     opts.Tenant,
+		terminalID: opts.TerminalID,
+		timeout:    timeout,
 		httpClient: &http.Client{
-			Timeout:   30 * time.Second,
+			Timeout:   timeout,
 			Transport: transport,
 		},
 	}
-
 	return c, nil
 }
 
-// Connect verifica conectividad con ERPGo.
-func (c *HTTPClient) Connect(ctx context.Context) error {
+// SetTenant permite refrescar la empresa sin recrear el cliente (por ejemplo si
+// el .env se corrige en caliente).
+func (c *HTTPClient) SetTenant(tenant string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.tenant = tenant
+	c.mu.Unlock()
+}
 
-	if c.closed {
-		return errors.New("client is closed")
+// BaseURL devuelve la base normalizada.
+func (c *HTTPClient) BaseURL() string { return c.baseURL }
+
+// Connect verifica conectividad y certifica la identidad de la caja.
+func (c *HTTPClient) Connect(ctx context.Context) error {
+	if c.isClosed() {
+		return ErrClientClosed
 	}
-
-	ok, err := c.CheckConnection()
+	info, err := c.Ping()
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	if !ok {
-		return errors.New("server unreachable")
+	if !info.Success {
+		return errors.New("connect: el servidor no confirmó el latido")
 	}
 	return nil
 }
@@ -96,302 +126,225 @@ func (c *HTTPClient) Connect(ctx context.Context) error {
 func (c *HTTPClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
+	if c.closed {
+		return nil
+	}
 	c.closed = true
 	c.httpClient.CloseIdleConnections()
 	return nil
 }
 
-// CheckConnection verifica conectividad con ERPGo.
-func (c *HTTPClient) CheckConnection() (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (c *HTTPClient) isClosed() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.closed
+}
+
+// ---------------------------------------------------------------------------
+// Núcleo HTTP
+// ---------------------------------------------------------------------------
+
+// do ejecuta una petición y decodifica la respuesta en out (si no es nil).
+func (c *HTTPClient) do(ctx context.Context, method, path string, payload interface{}, out interface{}) error {
+	if c.isClosed() {
+		return ErrClientClosed
+	}
+
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("marshal %s: %w", path, err)
+		}
+		body = bytes.NewReader(raw)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	url := apiURLHttp(c.baseURL, "/api/pos/products")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, method, apiURL(c.baseURL, path), body)
 	if err != nil {
-		return false, err
+		return fmt.Errorf("%s: %w", path, err)
 	}
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-API-Key", c.apiKey)
 	req.Header.Set("X-Terminal-ID", c.terminalID)
+	if c.tenant != "" {
+		req.Header.Set("X-POS-Tenant", c.tenant)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: %w", path, ErrTimeout)
+		}
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			return fmt.Errorf("%s: %v", path, uerr.Err)
+		}
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	defer drainBody(resp.Body)
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("%s: %w", path, ErrUnauthorized)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return errStatus(path, resp.StatusCode, raw)
+	}
+
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("%s: decode: %w", path, err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Latido e identidad
+// ---------------------------------------------------------------------------
+
+// Ping consulta GET /api/pos/ping. Es el latido de la caja: barato (no baja
+// catálogo) y devuelve empresa/sucursal/terminal reconocidos por el servidor.
+func (c *HTTPClient) Ping() (PingInfo, error) {
+	var info PingInfo
+	if err := c.do(context.Background(), http.MethodGet, "/api/pos/ping", nil, &info); err != nil {
+		return info, err
+	}
+	if !info.Success {
+		return info, errors.New("el servidor no confirmó el latido")
+	}
+	return info, nil
+}
+
+// CheckConnection devuelve true si el latido responde.
+func (c *HTTPClient) CheckConnection() (bool, error) {
+	_, err := c.Ping()
 	if err != nil {
 		return false, nil
 	}
-	defer drain(resp.Body)
-
-	return resp.StatusCode == http.StatusOK, nil
+	return true, nil
 }
 
-// ValidateAPIKey valida la API key.
+// ValidateAPIKey comprueba la key y devuelve la sucursal.
 func (c *HTTPClient) ValidateAPIKey() (bool, BranchInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	url := apiURLHttp(c.baseURL, "/api/pos/validate-key")
-	body := []byte(fmt.Sprintf(`{"api_key":"%s"}`, c.apiKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
+	var result struct {
+		Valid      bool   `json:"valid"`
+		BranchID   int    `json:"branch_id"`
+		BranchName string `json:"branch_name"`
+		Error      string `json:"error"`
+	}
+	payload := map[string]string{"api_key": c.apiKey}
+	if err := c.do(context.Background(), http.MethodPost, "/api/pos/validate-key", payload, &result); err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			return false, BranchInfo{}, nil
+		}
 		return false, BranchInfo{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return false, BranchInfo{}, fmt.Errorf("validate: %w", err)
+	info := BranchInfo{
+		BranchID:   result.BranchID,
+		BranchName: result.BranchName,
+		TerminalID: c.terminalID,
 	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return false, BranchInfo{}, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, BranchInfo{}, fmt.Errorf("validate: HTTP %d", resp.StatusCode)
-	}
-
-	var info BranchInfo
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		return false, BranchInfo{}, err
-	}
-	return true, info, nil
+	return result.Valid, info, nil
 }
 
-// SyncSale envía una venta a ERPGo.
+// ---------------------------------------------------------------------------
+// Ventas
+// ---------------------------------------------------------------------------
+
+// SyncSale envía una venta y devuelve el id remoto y el número fiscal.
 func (c *HTTPClient) SyncSale(sale SaleData) (string, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	body, err := json.Marshal(sale)
-	if err != nil {
-		return "", "", fmt.Errorf("marshal: %w", err)
-	}
-
-	url := apiURLHttp(c.baseURL, "/api/pos/sync/sale")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
+	var result SyncResponse
+	if err := c.do(context.Background(), http.MethodPost, "/api/pos/sync/sale", sale, &result); err != nil {
 		return "", "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", "", fmt.Errorf("sync sale: %w", err)
-	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", "", fmt.Errorf("sync sale HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", "", fmt.Errorf("decode: %w", err)
-	}
-
 	if !result.Success {
-		return "", "", fmt.Errorf("server rejected: %s", result.Message)
+		msg := result.Message
+		if msg == "" {
+			msg = result.Error
+		}
+		if msg == "" {
+			msg = "rechazada sin motivo"
+		}
+		return "", "", fmt.Errorf("el servidor rechazó la venta: %s", msg)
 	}
-
 	return result.RemoteID, result.FiscalNumber, nil
 }
 
-// DownloadProducts descarga catálogo de productos.
-func (c *HTTPClient) DownloadProducts() ([]ProductData, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+// ---------------------------------------------------------------------------
+// Catálogo
+// ---------------------------------------------------------------------------
 
-	url := apiURLHttp(c.baseURL, "/api/pos/products")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
+// DownloadProducts baja el catálogo de productos.
+func (c *HTTPClient) DownloadProducts() ([]ProductData, error) {
+	var products []ProductData
+	if err := c.do(context.Background(), http.MethodGet, "/api/pos/products", nil, &products); err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download products: %w", err)
-	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("download products HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var products []ProductData
-	if err := json.NewDecoder(resp.Body).Decode(&products); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-
 	return products, nil
 }
 
-// DownloadCustomers descarga lista de clientes.
+// DownloadCustomers baja la lista de clientes.
 func (c *HTTPClient) DownloadCustomers() ([]CustomerData, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	url := apiURLHttp(c.baseURL, "/api/pos/customers")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
+	var customers []CustomerData
+	if err := c.do(context.Background(), http.MethodGet, "/api/pos/customers", nil, &customers); err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download customers: %w", err)
-	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("download customers HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var customers []CustomerData
-	if err := json.NewDecoder(resp.Body).Decode(&customers); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-
 	return customers, nil
 }
 
-// ShiftOpen abre un turno en ERPGo.
-func (c *HTTPClient) ShiftOpen(terminalID string, openingAmount, openingAmountUSD float64) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+// ---------------------------------------------------------------------------
+// Turnos (cola offline, autenticada por API key)
+// ---------------------------------------------------------------------------
 
-	body, _ := json.Marshal(map[string]interface{}{
-		"terminal_id":        terminalID,
-		"opening_amount":     openingAmount,
-		"opening_amount_usd": openingAmountUSD,
-	})
-
-	url := apiURLHttp(c.baseURL, "/api/pos/shift/open")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
+// SyncShiftOpen sube la apertura de un turno.
+func (c *HTTPClient) SyncShiftOpen(p ShiftOpenData) (ShiftSyncResult, error) {
+	var result ShiftSyncResult
+	if err := c.do(context.Background(), http.MethodPost, "/api/pos/sync/shift/open", p, &result); err != nil {
+		return result, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("shift open: %w", err)
-	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("shift open HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("decode: %w", err)
-	}
-
 	if !result.Success {
-		return "", fmt.Errorf("server rejected shift open: %s", result.Message)
+		return result, fmt.Errorf("apertura rechazada: %s", result.Message)
 	}
-
-	return result.RemoteID, nil
-}
-
-// ShiftClose cierra un turno en ERPGo.
-func (c *HTTPClient) ShiftClose(terminalID string, expectedBalance, expectedBalanceUSD float64, closeNote, closureType, supervisorID, supervisorCode string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"terminal_id":          terminalID,
-		"expected_balance":     expectedBalance,
-		"expected_balance_usd": expectedBalanceUSD,
-		"close_note":           closeNote,
-		"closure_type":         closureType,
-		"supervisor_id":        supervisorID,
-		"supervisor_code":      supervisorCode,
-	})
-
-	url := apiURLHttp(c.baseURL, "/api/pos/shift/close")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("shift close: %w", err)
-	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("shift close HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("decode: %w", err)
-	}
-
-	if !result.Success {
-		return "", fmt.Errorf("server rejected shift close: %s", result.Message)
-	}
-
-	return result.RemoteID, nil
-}
-
-// ShiftStatus consulta el estado del turno.
-func (c *HTTPClient) ShiftStatus(terminalID string) (map[string]interface{}, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	url := fmt.Sprintf("%s/api/pos/shift/status?terminal_id=%s", c.baseURL, terminalID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("shift status: %w", err)
-	}
-	defer drain(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("shift status HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-
 	return result, nil
 }
 
-// drain lee y descarta el body.
-func drain(body io.ReadCloser) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, 8*1024))
-	_ = body.Close()
+// SyncShiftClose sube el cierre de un turno.
+func (c *HTTPClient) SyncShiftClose(p ShiftCloseData) (ShiftSyncResult, error) {
+	var result ShiftSyncResult
+	if err := c.do(context.Background(), http.MethodPost, "/api/pos/sync/shift/close", p, &result); err != nil {
+		return result, err
+	}
+	if !result.Success {
+		return result, fmt.Errorf("cierre rechazado: %s", result.Message)
+	}
+	return result, nil
+}
+
+// ShiftStatus consulta los turnos que el servidor tiene para esta terminal.
+func (c *HTTPClient) ShiftStatus(terminalID string) ([]map[string]interface{}, error) {
+	if strings.TrimSpace(terminalID) == "" {
+		terminalID = c.terminalID
+	}
+	path := "/api/pos/sync/shift/status?terminal_id=" + url.QueryEscape(terminalID)
+	var result struct {
+		Success bool                     `json:"success"`
+		Shifts  []map[string]interface{} `json:"shifts"`
+	}
+	if err := c.do(context.Background(), http.MethodGet, path, nil, &result); err != nil {
+		return nil, err
+	}
+	return result.Shifts, nil
 }
 
 // Compile-time check

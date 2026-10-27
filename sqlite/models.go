@@ -32,20 +32,23 @@ type Customer struct {
 
 // Sale represents a sale transaction in the POS local database.
 type Sale struct {
-	LocalID       int64          `json:"local_id"`
-	RemoteID      sql.NullInt64  `json:"remote_id"`
-	TerminalID    string         `json:"terminal_id"`
-	Timestamp     time.Time      `json:"timestamp"`
-	CustomerRIF   string         `json:"customer_rif"`
-	CustomerName  string         `json:"customer_name"`
-	Subtotal      float64        `json:"subtotal"`
-	Tax           float64        `json:"tax"`
-	Total         float64        `json:"total"`
-	Discount      float64        `json:"discount"`
-	Status        string         `json:"status"`
-	FiscalNumber  string         `json:"fiscal_number"`
-	FiscalSerial  string         `json:"fiscal_serial"`
-	PaymentMethod string         `json:"payment_method"`
+	LocalID       int64         `json:"local_id"`
+	RemoteID      sql.NullInt64 `json:"remote_id"`
+	TerminalID    string        `json:"terminal_id"`
+	Timestamp     time.Time     `json:"timestamp"`
+	CustomerRIF   string        `json:"customer_rif"`
+	CustomerName  string        `json:"customer_name"`
+	Subtotal      float64       `json:"subtotal"`
+	Tax           float64       `json:"tax"`
+	Total         float64       `json:"total"`
+	Discount      float64       `json:"discount"`
+	Status        string        `json:"status"`
+	FiscalNumber  string        `json:"fiscal_number"`
+	FiscalSerial  string        `json:"fiscal_serial"`
+	PaymentMethod string        `json:"payment_method"`
+	// TurnID vincula la venta con el turno local (turnos.id) en el que se
+	// cobró. Es NULL para ventas anteriores a la gestión de turnos.
+	TurnID sql.NullInt64 `json:"turn_id"`
 }
 
 // SaleItem represents an item within a sale.
@@ -352,9 +355,9 @@ func (l *LocalDB) CreateSale(s Sale, items []SaleItem, payments []SalePayment) (
 
 	// Insert sale
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO sales (terminal_id, customer_rif, customer_name, subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		s.TerminalID, s.CustomerRIF, s.CustomerName, s.Subtotal, s.Tax, s.Total, s.Discount, s.Status, s.FiscalNumber, s.FiscalSerial, s.PaymentMethod,
+		`INSERT INTO sales (terminal_id, customer_rif, customer_name, subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method, turn_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.TerminalID, s.CustomerRIF, s.CustomerName, s.Subtotal, s.Tax, s.Total, s.Discount, s.Status, s.FiscalNumber, s.FiscalSerial, s.PaymentMethod, s.TurnID,
 	)
 	if err != nil {
 		tx.Rollback()
@@ -407,7 +410,7 @@ func (l *LocalDB) GetSaleByLocalID(localID int64) (Sale, error) {
 
 	row := l.db.QueryRowContext(ctx,
 		`SELECT local_id, remote_id, terminal_id, timestamp, customer_rif, customer_name,
-		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method
+		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method, turn_id
 		 FROM sales WHERE local_id = ?`,
 		localID,
 	)
@@ -416,6 +419,7 @@ func (l *LocalDB) GetSaleByLocalID(localID int64) (Sale, error) {
 	err := row.Scan(
 		&s.LocalID, &s.RemoteID, &s.TerminalID, &s.Timestamp, &s.CustomerRIF, &s.CustomerName,
 		&s.Subtotal, &s.Tax, &s.Total, &s.Discount, &s.Status, &s.FiscalNumber, &s.FiscalSerial, &s.PaymentMethod,
+		&s.TurnID,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -426,16 +430,21 @@ func (l *LocalDB) GetSaleByLocalID(localID int64) (Sale, error) {
 	return s, nil
 }
 
-// GetPendingSales retrieves all sales with status 'pending'.
+// GetPendingSales retrieves all sales with status 'pending' whose backoff has
+// expired (next_attempt IS NULL or in the past).
 func (l *LocalDB) GetPendingSales() ([]Sale, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
 
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT local_id, remote_id, terminal_id, timestamp, customer_rif, customer_name,
-		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method
-		 FROM sales WHERE status = 'pending'
+		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method, turn_id
+		 FROM sales
+		 WHERE status = 'pending'
+		   AND (next_attempt IS NULL OR next_attempt <= ?)
 		 ORDER BY timestamp`,
+		now,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get pending sales: %w", err)
@@ -445,6 +454,32 @@ func (l *LocalDB) GetPendingSales() ([]Sale, error) {
 	return scanSales(rows)
 }
 
+// CountPendingSales cuenta ventas sin subir (ignora el backoff: es para la UI).
+func (l *LocalDB) CountPendingSales() int {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	var n int
+	_ = l.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sales WHERE status = 'pending'`,
+	).Scan(&n)
+	return n
+}
+
+// CountManualReviewSales cuenta ventas que el servidor rechazó por datos
+// inválidos. Se muestran aparte: no se reintentan solas, necesitan a una
+// persona que corrija el dato.
+func (l *LocalDB) CountManualReviewSales() int {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	var n int
+	_ = l.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sales WHERE status = 'manual_review'`,
+	).Scan(&n)
+	return n
+}
+
 // GetSalesByDate retrieves all sales for a given date (YYYY-MM-DD).
 func (l *LocalDB) GetSalesByDate(date string) ([]Sale, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
@@ -452,7 +487,7 @@ func (l *LocalDB) GetSalesByDate(date string) ([]Sale, error) {
 
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT local_id, remote_id, terminal_id, timestamp, customer_rif, customer_name,
-		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method
+		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method, turn_id
 		 FROM sales WHERE DATE(timestamp) = ?
 		 ORDER BY timestamp`,
 		date,
@@ -471,7 +506,8 @@ func (l *LocalDB) MarkSaleSynced(localID int64, remoteID string) error {
 	defer cancel()
 
 	_, err := l.db.ExecContext(ctx,
-		`UPDATE sales SET status = 'synced', remote_id = ? WHERE local_id = ?`,
+		`UPDATE sales SET status = 'synced', remote_id = ?, next_attempt = NULL, last_sync_error = ''
+		 WHERE local_id = ?`,
 		remoteID, localID,
 	)
 	if err != nil {
@@ -521,6 +557,7 @@ func scanSales(rows *sql.Rows) ([]Sale, error) {
 		if err := rows.Scan(
 			&s.LocalID, &s.RemoteID, &s.TerminalID, &s.Timestamp, &s.CustomerRIF, &s.CustomerName,
 			&s.Subtotal, &s.Tax, &s.Total, &s.Discount, &s.Status, &s.FiscalNumber, &s.FiscalSerial, &s.PaymentMethod,
+			&s.TurnID,
 		); err != nil {
 			return nil, fmt.Errorf("scan sale: %w", err)
 		}
@@ -612,7 +649,8 @@ func (l *LocalDB) MarkSaleRetry(localID int64, attempts int, errorMsg string) er
 	return nil
 }
 
-// ScheduleNextSync updates the next sync attempt time in the sync_queue.
+// ScheduleNextSync updates the next sync attempt time in the sync_queue and
+// mirrors it into sales.next_attempt so GetPendingSales can honour the backoff.
 func (l *LocalDB) ScheduleNextSync(localID int64, nextAttempt time.Time, lastError string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
@@ -628,6 +666,13 @@ func (l *LocalDB) ScheduleNextSync(localID int64, nextAttempt time.Time, lastErr
 	)
 	if err != nil {
 		return fmt.Errorf("schedule next sync: %w", err)
+	}
+
+	if _, err := l.db.ExecContext(ctx,
+		`UPDATE sales SET next_attempt = ? WHERE local_id = ?`,
+		nextAttempt.UTC().Format("2006-01-02 15:04:05"), localID,
+	); err != nil {
+		return fmt.Errorf("schedule next sync (sale): %w", err)
 	}
 	return nil
 }

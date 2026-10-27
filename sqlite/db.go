@@ -253,23 +253,38 @@ func (l *LocalDB) createSchema() error {
 		// =============================================
 		`CREATE TABLE IF NOT EXISTS turnos (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			local_uuid TEXT,
 			terminal_id TEXT,
 			branch_id INTEGER DEFAULT 0,
 			user_id TEXT,
 			user_name TEXT,
+			supervisor_id TEXT,
+			supervisor_name TEXT,
 			opened_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			closed_at DATETIME,
 			initial_fund REAL DEFAULT 0,
+			initial_fund_usd REAL DEFAULT 0,
 			declared_cash REAL DEFAULT 0,
+			declared_cash_usd REAL DEFAULT 0,
 			declared_card REAL DEFAULT 0,
 			system_cash REAL DEFAULT 0,
+			system_cash_usd REAL DEFAULT 0,
 			system_card REAL DEFAULT 0,
 			difference REAL DEFAULT 0,
+			difference_usd REAL DEFAULT 0,
 			total_sales REAL DEFAULT 0,
 			total_refunds REAL DEFAULT 0,
 			sales_count INTEGER DEFAULT 0,
 			status TEXT DEFAULT 'open',
-			notes TEXT
+			closure_type TEXT,
+			till_purpose TEXT,
+			notes TEXT,
+			open_synced INTEGER DEFAULT 0,
+			close_synced INTEGER DEFAULT 0,
+			remote_id TEXT,
+			sync_attempts INTEGER DEFAULT 0,
+			last_sync_error TEXT,
+			next_attempt DATETIME
 		)`,
 		`CREATE TABLE IF NOT EXISTS turn_payments (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -292,6 +307,73 @@ func (l *LocalDB) createSchema() error {
 		}
 	}
 
+	// Columnas añadidas después de que algunas cajas ya tenían su SQLite.
+	// CREATE TABLE IF NOT EXISTS no las agrega a una tabla existente, así que
+	// se migra explícitamente. Es idempotente.
+	if err := l.ensureColumns("turnos", map[string]string{
+		"local_uuid":        "TEXT",
+		"supervisor_id":     "TEXT",
+		"supervisor_name":   "TEXT",
+		"initial_fund_usd":  "REAL DEFAULT 0",
+		"declared_cash_usd": "REAL DEFAULT 0",
+		"system_cash_usd":   "REAL DEFAULT 0",
+		"difference_usd":    "REAL DEFAULT 0",
+		"closure_type":      "TEXT",
+		"till_purpose":      "TEXT",
+		"open_synced":       "INTEGER DEFAULT 0",
+		"close_synced":      "INTEGER DEFAULT 0",
+		"remote_id":         "TEXT",
+		"sync_attempts":     "INTEGER DEFAULT 0",
+		"last_sync_error":   "TEXT",
+		"next_attempt":      "DATETIME",
+	}); err != nil {
+		return err
+	}
+
+	if err := l.ensureColumns("sales", map[string]string{
+		"turn_id":      "INTEGER",
+		"next_attempt": "DATETIME",
+	}); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// ensureColumns agrega columnas que falten a una tabla existente.
+// Se apoya en PRAGMA table_info: si la columna ya está, no hace nada.
+func (l *LocalDB) ensureColumns(table string, columns map[string]string) error {
+	rows, err := l.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return fmt.Errorf("pragma %s: %w", table, err)
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt interface{}
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan pragma %s: %w", table, err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("pragma %s: %w", table, err)
+	}
+	rows.Close()
+
+	for name, decl := range columns {
+		if existing[name] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, name, decl)
+		if _, err := l.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrando %s.%s: %w", table, name, err)
+		}
+	}
 	return nil
 }
 
