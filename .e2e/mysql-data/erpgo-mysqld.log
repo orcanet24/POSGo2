@@ -1,0 +1,9 @@
+mysqld: Can't open shared library 'C:\laragon\bin\mysql\mysql-8.0.30-winx64\lib\plugin\component_reference_cache.dll' (errno: 126 No se puede encontrar el módulo especificado.)
+mysqld: Cannot load component from specified URN: 'file://component_reference_cache'.
+2026-10-13T22:20:02.265087Z 0 [System] [MY-010116] [Server] C:\laragon\bin\mysql\mysql-8.0.30-winx64\bin\mysqld.exe (mysqld 8.0.30) starting as process 404
+2026-10-13T22:20:02.297371Z 1 [System] [MY-013576] [InnoDB] InnoDB initialization has started.
+2026-10-13T22:20:03.919926Z 1 [System] [MY-013577] [InnoDB] InnoDB initialization has ended.
+2026-10-13T22:20:06.827337Z 0 [Warning] [MY-013829] [Server] Missing data directory for ICU regular expressions: C:\laragon\bin\mysql\mysql-8.0.30-winx64\lib\private\.
+2026-10-13T22:20:06.922298Z 0 [Warning] [MY-010068] [Server] CA certificate ca.pem is self signed.
+2026-10-13T22:20:06.922632Z 0 [System] [MY-013602] [Server] Channel mysql_main configured to support TLS. Encrypted connections are now supported for this channel.
+2026-10-13T22:20:07.288668Z 0 [System] [MY-010931] [Server] C:\laragon\bin\mysql\mysql-8.0.30-winx64\bin\mysqld.exe: ready for connections. Version: '8.0.30'  socket: ''  port: 3307  MySQL Community Server - GPL.

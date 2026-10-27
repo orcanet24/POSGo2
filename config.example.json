@@ -1,0 +1,17 @@
+{
+  "terminal_id": "caja-01",
+  "branch_id": 1,
+  "tenant": "default",
+  "api_key": "",
+  "server_url": "localhost:8080",
+  "grpc_server_url": "localhost:9095",
+  "printer_port": "http://localhost:8881",
+  "printer_brand": "tfhka",
+  "printer_model": "TFHKA-S1",
+  "baud_rate": 9600,
+  "db_path": "./data/pos_terminal.db",
+  "sync_interval": 30,
+  "fiscal_enabled": true,
+  "offline_allowed": true,
+  "max_offline_sales": 1000
+}

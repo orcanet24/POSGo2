@@ -1,0 +1,18 @@
+2026/10/08 18:36:50 main.go:51: ═══════════════════════════════════════════════════
+2026/10/08 18:36:50 main.go:52:   ERP Go POS - Terminal de Punta de Venta
+2026/10/08 18:36:50 main.go:53: ═══════════════════════════════════════════════════
+2026/10/08 18:36:50 main.go:61: Terminal: caja-test-01
+2026/10/08 18:36:50 main.go:62: Sucursal:  (ID: 1)
+2026/10/08 18:36:50 main.go:63: Servidor: localhost:8080
+2026/10/08 18:36:50 main.go:64: Impresora: http://localhost:8881 (tfhka TFHKA-S1)
+2026/10/08 18:36:50 main.go:75: Base de datos local: ./data/pos_test.db
+2026/10/08 18:36:50 printer.go:72: 🖨️  Usando simulador fiscal en http://localhost:8881
+2026/10/08 18:36:50 main.go:95: 🖨️  Impresora fiscal inicializada: tfhka (http://localhost:8881 @ 9600 baud)
+2026/10/08 18:36:50 main.go:110: ✅ API key validada correctamente
+2026/10/08 18:36:50 main.go:131: ✅ Cliente gRPC conectado
+2026/10/08 18:36:50 sync_worker.go:90: SyncWorker: iniciado (cada 30s)
+2026/10/08 18:36:50 main.go:136: 🔄 Sincronización iniciada (cada 30 segundos)
+2026/10/08 18:36:50 main.go:284: 🖥️  UI POS disponible en: http://localhost:9090
+2026/10/08 18:36:50 main.go:142: ═══════════════════════════════════════════════════
+2026/10/08 18:36:50 main.go:143:   POS listo. Presione Ctrl+C para salir.
+2026/10/08 18:36:50 main.go:144: ═══════════════════════════════════════════════════

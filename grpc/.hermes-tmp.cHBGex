@@ -1,0 +1,383 @@
+// Package grpc2 provides background synchronization of local sales to the
+// central ERPGo server.
+//
+// The SyncWorker runs a periodic background goroutine that pulls pending sales
+// from the local SQLite database and pushes them to the server through the
+// SyncClient interface. It implements staggered retry logic, connection
+// checking, and conflict resolution.
+package grpc2
+
+import (
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"erpgo-pos/config"
+	"erpgo-pos/sqlite"
+)
+
+// retrySchedule defines the backoff intervals for each successive sync
+// attempt. After the fifth failure the sale is flagged for manual review.
+var retrySchedule = []time.Duration{
+	0,               // first retry: immediate
+	5 * time.Second, // second retry: 5s
+	30 * time.Second, // third retry: 30s
+	2 * time.Minute, // fourth retry: 2m
+	10 * time.Minute, // fifth retry: 10m
+)
+
+const maxRetries = 5
+
+// SyncWorker orchestrates periodic synchronisation of local sales data with
+// the central ERPGo server.
+type SyncWorker struct {
+	db       *sqlite.LocalDB
+	config   *config.Config
+	client   SyncClient
+	running  bool
+	mu       sync.Mutex
+	interval time.Duration
+	ticker   *time.Ticker
+	doneCh   chan struct{}
+}
+
+// NewSyncWorker creates a new SyncWorker with the given database, config,
+// and sync interval. The interval is how often the worker wakes up to check
+// for pending sales.
+func NewSyncWorker(db *sqlite.LocalDB, cfg *config.Config, interval time.Duration) *SyncWorker {
+	return &SyncWorker{
+		db:       db,
+		config:   cfg,
+		interval: interval,
+		doneCh:   make(chan struct{}),
+	}
+}
+
+// SetClient assigns the SyncClient used for server communication. It must be
+// called before Start.
+func (w *SyncWorker) SetClient(client SyncClient) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.client = client
+}
+
+// Start launches the background goroutine that periodically syncs pending
+// sales. It is safe to call multiple times; subsequent calls are no-ops.
+func (w *SyncWorker) Start() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.running {
+		log.Println("SyncWorker: already running, ignoring Start")
+		return
+	}
+
+	if w.client == nil {
+		log.Println("SyncWorker: cannot start without a SyncClient, call SetClient first")
+		return
+	}
+
+	w.running = true
+	w.ticker = time.NewTicker(w.interval)
+	go w.run()
+	log.Printf("SyncWorker: started with interval %v", w.interval)
+}
+
+// Stop gracefully terminates the background goroutine. It is safe to call
+// multiple times; subsequent calls are no-ops.
+func (w *SyncWorker) Stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.running {
+		return
+	}
+
+	w.running = false
+	if w.ticker != nil {
+		w.ticker.Stop()
+	}
+	close(w.doneCh)
+	log.Println("SyncWorker: stopped")
+}
+
+// run is the main worker loop. It exits when Stop is called.
+func (w *SyncWorker) run() {
+	for {
+		select {
+		case <-w.doneCh:
+			return
+		case <-w.ticker.C:
+			if err := w.SyncNow(); err != nil {
+				log.Printf("SyncWorker: periodic sync error: %v", err)
+			}
+		}
+	}
+}
+
+// SyncNow forces an immediate sync of all pending sales. It can be called
+// independently of the background ticker.
+func (w *SyncWorker) SyncNow() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.client == nil {
+		return fmt.Errorf("SyncWorker: no SyncClient configured")
+	}
+
+	// Verify server connectivity before attempting any sync.
+	connected, err := w.client.CheckConnection()
+	if err != nil {
+		return fmt.Errorf("SyncWorker: connection check failed: %w", err)
+	}
+	if !connected {
+		log.Println("SyncWorker: server unreachable, skipping sync cycle")
+		return nil
+	}
+
+	return w.syncPendingSales()
+}
+
+// syncPendingSales fetches all pending sales from the local database and
+// attempts to sync each one in chronological order.
+func (w *SyncWorker) syncPendingSales() error {
+	sales, err := w.db.GetPendingSales()
+	if err != nil {
+		return fmt.Errorf("SyncWorker: failed to fetch pending sales: %w", err)
+	}
+
+	if len(sales) == 0 {
+		log.Println("SyncWorker: no pending sales to sync")
+		return nil
+	}
+
+	log.Printf("SyncWorker: syncing %d pending sale(s)", len(sales))
+
+	for _, sale := range sales {
+		if err := w.syncOneSale(sale.LocalID); err != nil {
+			log.Printf("SyncWorker: error syncing sale %d: %v", sale.LocalID, err)
+			if handlerErr := w.handleSyncError(sale.LocalID, err); handlerErr != nil {
+				log.Printf("SyncWorker: handleSyncError failed for sale %d: %v", sale.LocalID, handlerErr)
+			}
+		}
+	}
+
+	return nil
+}
+
+// syncOneSale retrieves a single pending sale and pushes it to the server.
+// On success the sale is marked as synced.
+func (w *SyncWorker) syncOneSale(localID int64) error {
+	sale, err := w.db.GetSaleByLocalID(localID)
+	if err != nil {
+		return fmt.Errorf("get sale %d: %w", localID, err)
+	}
+
+	// Skip already-synced sales.
+	if sale.Status == "synced" {
+		log.Printf("SyncWorker: sale %d already synced, skipping", localID)
+		return nil
+	}
+
+	// Fetch sale items from the database.
+	items, err := w.db.GetSaleItemsByLocalID(localID)
+	if err != nil {
+		return fmt.Errorf("get items for sale %d: %w", localID, err)
+	}
+
+	// Build the SaleData payload for the server.
+	saleData := SaleData{
+		TerminalID:     sale.TerminalID,
+		CashRegisterID: w.config.CashRegisterID,
+		Token:          w.config.APIKey,
+		Total:          sale.Total,
+		Tax:            sale.Tax,
+		Offline:        true,
+		OfflineID:      fmt.Sprintf("local-%d", sale.LocalID),
+		FiscalNumber:   sale.FiscalNumber,
+	}
+
+	// Convert local sale items to SaleItem structs.
+	for _, item := range items {
+		saleData.Items = append(saleData.Items, SaleItem{
+			ProductCode: item.ProductCode,
+			Description: item.Description,
+			Quantity:    item.Quantity,
+			UnitPrice:   item.UnitPrice,
+			TaxRate:     item.TaxRate,
+		})
+	}
+
+	// Convert customer data if present.
+	if sale.CustomerRIF != "" {
+		saleData.Customer = CustomerData{
+			RIF:  sale.CustomerRIF,
+			Name: sale.CustomerName,
+		}
+	}
+
+	// Push to server.
+	remoteID, fiscalNumber, err := w.client.SyncSale(saleData)
+	if err != nil {
+		return fmt.Errorf("sync sale %d: %w", localID, err)
+	}
+
+	// Mark as synced in the local database.
+	if err := w.db.MarkSaleSynced(localID, remoteID); err != nil {
+		return fmt.Errorf("mark sale %d synced: %w", localID, err)
+	}
+
+	// Update fiscal number if the server assigned one.
+	if fiscalNumber != "" && fiscalNumber != sale.FiscalNumber {
+		if err := w.db.UpdateFiscalNumber(localID, fiscalNumber); err != nil {
+			log.Printf("SyncWorker: failed to update fiscal number for sale %d: %v", localID, err)
+		}
+	}
+
+	log.Printf("SyncWorker: sale %d synced successfully (remote ID: %d)", localID, remoteID)
+	return nil
+}
+
+// handleSyncError applies retry logic for a failed sync attempt. After
+// maxRetries consecutive failures, the sale is marked for manual review.
+func (w *SyncWorker) handleSyncError(localID int64, err error) error {
+	// Get current sync attempts from the database.
+	attempts, getErr := w.db.GetSyncAttempts(localID)
+	if getErr != nil {
+		return fmt.Errorf("get sync attempts for sale %d: %w", localID, getErr)
+	}
+
+	attempts++
+
+	if attempts >= maxRetries {
+		// Mark for manual review after exhausting retries.
+		if markErr := w.db.MarkSaleManualReview(localID, err.Error()); markErr != nil {
+			return fmt.Errorf("mark sale %d for manual review: %w", localID, markErr)
+		}
+		log.Printf("SyncWorker: sale %d marked for manual review after %d failed attempts", localID, attempts)
+		return nil
+	}
+
+	// Update sync attempts and last error in the database.
+	if updateErr := w.db.MarkSaleRetry(localID, attempts, err.Error()); updateErr != nil {
+		return fmt.Errorf("mark sale %d retry: %w", localID, updateErr)
+	}
+
+	// Schedule next attempt with the appropriate backoff.
+	backoff := retrySchedule[attempts]
+	nextAttempt := time.Now().Add(backoff)
+	if scheduleErr := w.db.ScheduleNextSync(localID, nextAttempt); scheduleErr != nil {
+		return fmt.Errorf("schedule next sync for sale %d: %w", localID, scheduleErr)
+	}
+
+	log.Printf("SyncWorker: sale %d retry %d scheduled in %v", localID, attempts, backoff)
+	return nil
+}
+
+// DownloadInventory fetches the product catalog from the central server and
+// upserts each product into the local database.
+func (w *SyncWorker) DownloadInventory() error {
+	w.mu.Lock()
+	client := w.client
+	w.mu.Unlock()
+
+	if client == nil {
+		return fmt.Errorf("SyncWorker: no SyncClient configured")
+	}
+
+	// Verify server connectivity.
+	connected, err := client.CheckConnection()
+	if err != nil {
+		return fmt.Errorf("SyncWorker: connection check failed: %w", err)
+	}
+	if !connected {
+		log.Println("SyncWorker: server unreachable, skipping inventory download")
+		return nil
+	}
+
+	products, err := client.DownloadProducts()
+	if err != nil {
+		return fmt.Errorf("SyncWorker: download products: %w", err)
+	}
+
+	now := time.Now()
+	for _, pd := range products {
+		p := sqlite.Product{
+			Code:     pd.Code,
+			Name:     pd.Description,
+			Price:    pd.Price,
+			TaxRate:  pd.TaxRate,
+			Stock:    pd.Stock,
+			Category: pd.Category,
+			Barcode:  pd.Barcode,
+			LastSync: &now,
+		}
+
+		// Conflict resolution: if a product doesn't exist in central
+		// (e.g., locally created), log warning but skip.
+		if pd.Code == "" {
+			log.Printf("SyncWorker: skipping product with empty code")
+			continue
+		}
+
+		if err := w.db.UpsertProduct(p); err != nil {
+			log.Printf("SyncWorker: failed to upsert product %s: %v", pd.Code, err)
+		}
+	}
+
+	log.Printf("SyncWorker: downloaded %d product(s)", len(products))
+	return nil
+}
+
+// DownloadCustomersList fetches the customer list from the central server and
+// upserts each customer into the local database.
+func (w *SyncWorker) DownloadCustomersList() error {
+	w.mu.Lock()
+	client := w.client
+	w.mu.Unlock()
+
+	if client == nil {
+		return fmt.Errorf("SyncWorker: no SyncClient configured")
+	}
+
+	// Verify server connectivity.
+	connected, err := client.CheckConnection()
+	if err != nil {
+		return fmt.Errorf("SyncWorker: connection check failed: %w", err)
+	}
+	if !connected {
+		log.Println("SyncWorker: server unreachable, skipping customers download")
+		return nil
+	}
+
+	customers, err := client.DownloadCustomers()
+	if err != nil {
+		return fmt.Errorf("SyncWorker: download customers: %w", err)
+	}
+
+	now := time.Now()
+	for _, cd := range customers {
+		c := sqlite.Customer{
+			RIF:      cd.RIF,
+			Name:     cd.Name,
+			Address:  cd.Address,
+			Phone:    cd.Phone,
+			LastSync: &now,
+		}
+
+		// Conflict resolution: if customer doesn't exist in central,
+		// log warning but skip (RIF is required).
+		if cd.RIF == "" {
+			log.Printf("SyncWorker: skipping customer with empty RIF (name: %s)", cd.Name)
+			continue
+		}
+
+		if err := w.db.UpsertCustomer(c); err != nil {
+			log.Printf("SyncWorker: failed to upsert customer %s: %v", cd.RIF, err)
+		}
+	}
+
+	log.Printf("SyncWorker: downloaded %d customer(s)", len(customers))
+	return nil
+}
