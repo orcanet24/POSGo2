@@ -1,13 +1,13 @@
-// Package grpc2 provides background synchronization of local sales to the
-// central ERPGo server.
+// Package grpc2 — sincronización en segundo plano de la caja con ERPGo.
 //
-// Principios de diseño (resiliencia offline-first):
-// - El POS registra ventas 100% en SQLite local primero
-// - La sincronización al central es asíncrona y no bloquea
-// - Si no hay conexión, el POS sigue operando con su correlativo local
-// - Al restaurar conexión, las ventas se transmiten en orden FIFO (timestamp)
-// - Backoff exponencial: 5s, 30s, 2m, 5m, 15m, 30m, 1h
-// - El central procesa en orden de llegada, no de correlativo local
+// Diseño offline-first:
+//   - La venta se escribe primero en SQLite y se responde al cajero.
+//   - La subida es asíncrona; si no hay red, la cola espera.
+//   - Al reconectar se certifica la identidad (GET /api/pos/ping) y después se
+//     vacía la cola: primero los TURNOS (apertura/cierre) y luego las ventas.
+//     El orden importa: RRHH necesita el turno antes que las ventas del turno.
+//   - Backoff exponencial por venta y por turno; nada se pierde.
+//   - El catálogo se baja cada CatalogInterval, no en cada latido.
 package grpc2
 
 import (
@@ -22,113 +22,156 @@ import (
 
 // retrySchedule define los intervalos de reintento con backoff exponencial.
 var retrySchedule = []time.Duration{
-	5 * time.Second,  // 1er reintento
-	30 * time.Second, // 2do reintento
-	2 * time.Minute,  // 3er reintento
-	5 * time.Minute,  // 4to reintento
-	15 * time.Minute, // 5to reintento
-	30 * time.Minute, // 6to reintento
-	time.Hour,        // 7mo reintento+
+	5 * time.Second,
+	30 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	30 * time.Minute,
+	time.Hour,
 }
 
-const maxRetries = 7
+// SyncStatus es una foto del estado de sincronización para la UI local.
+type SyncStatus struct {
+	Online          bool      `json:"online"`
+	Syncing         bool      `json:"syncing"`
+	LastAttempt     time.Time `json:"last_attempt"`
+	LastSuccess     time.Time `json:"last_success"`
+	LastCatalogSync time.Time `json:"last_catalog_sync"`
+	LastError       string    `json:"last_error"`
+	PendingSales    int       `json:"pending_sales"`
+	PendingTurns    int       `json:"pending_turns"`
+	ManualReview    int       `json:"manual_review_sales"`
+	SentSales       int       `json:"sent_sales"`
+	FailedSales     int       `json:"failed_sales"`
+	Tenant          string    `json:"tenant"`
+	ServerTenant    string    `json:"server_tenant"`
+	BranchID        int       `json:"branch_id"`
+	BranchName      string    `json:"branch_name"`
+	APIVersion      int       `json:"api_version"`
+	ServerVersion   string    `json:"server_version"`
+}
 
-// SyncWorker orquesta la sincronización periódica de ventas locales con el servidor central.
+// SyncWorker orquesta la sincronización periódica.
 type SyncWorker struct {
-	db     *sqlite2.LocalDB
-	config *config.Config
-	client SyncClient
+	db          *sqlite2.LocalDB
+	config      *config.Config
+	client      SyncClient
 	fiscalBlock *FiscalBlockClient
 
-	mu       sync.Mutex
-	running  bool
-	interval time.Duration
-	doneCh   chan struct{}
-	ticker   *time.Ticker
+	mu              sync.RWMutex
+	running         bool
+	interval        time.Duration
+	catalogInterval time.Duration
+	doneCh          chan struct{}
+	stopOnce        sync.Once
+	ticker          *time.Ticker
 
-	// Estado de conexión
-	connected    bool
-	lastAttempt  time.Time
-	lastError    string
-	totalSent    int
-	totalFailed  int
+	// Estado de conexión y contadores (protegidos por mu).
+	online      bool
+	syncing     bool
+	lastAttempt time.Time
+	lastSuccess time.Time
+	lastCatalog time.Time
+	lastError   string
+	totalSent   int
+	totalFailed int
+	ping        PingInfo
+	hasPing     bool
 }
 
-// NewSyncWorker crea una nueva instancia del worker.
+// NewSyncWorker crea el worker. interval es el ritmo de la cola (ventas/turnos);
+// el catálogo usa config.CatalogInterval.
 func NewSyncWorker(db *sqlite2.LocalDB, cfg *config.Config, interval time.Duration) *SyncWorker {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	catalog := 15 * time.Minute
+	if cfg != nil && cfg.CatalogInterval > 0 {
+		catalog = time.Duration(cfg.CatalogInterval) * time.Second
+	}
 	return &SyncWorker{
-		db:       db,
-		config:   cfg,
-		interval: interval,
-		doneCh:   make(chan struct{}),
+		db:              db,
+		config:          cfg,
+		interval:        interval,
+		catalogInterval: catalog,
+		doneCh:          make(chan struct{}),
 	}
 }
 
 // SetClient asigna el cliente de sincronización.
 func (w *SyncWorker) SetClient(client SyncClient) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.client = client
+	w.mu.Unlock()
 }
 
-// GetClient retorna el cliente actual.
+// GetClient devuelve el cliente actual.
 func (w *SyncWorker) GetClient() (SyncClient, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 	return w.client, w.client != nil
 }
 
 // SetFiscalBlockClient asigna el cliente de bloques fiscales offline.
 func (w *SyncWorker) SetFiscalBlockClient(client *FiscalBlockClient) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.fiscalBlock = client
+	w.mu.Unlock()
 }
 
-// Start inicia el goroutine de sincronización.
+// Start lanza el goroutine de sincronización. Hace un primer intento inmediato
+// para no esperar un intervalo completo tras un arranque con red.
 func (w *SyncWorker) Start() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if w.running {
+		w.mu.Unlock()
 		return
 	}
-
 	if w.client == nil {
+		w.mu.Unlock()
 		log.Println("SyncWorker: sin cliente configurado")
 		return
 	}
-
 	w.running = true
 	w.ticker = time.NewTicker(w.interval)
+	w.mu.Unlock()
+
 	go w.run()
-	log.Printf("SyncWorker: iniciado (cada %v)", w.interval)
+	log.Printf("SyncWorker: iniciado (cola cada %v, catálogo cada %v)", w.interval, w.catalogInterval)
 }
 
 // Stop detiene el goroutine.
 func (w *SyncWorker) Stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if !w.running {
+		w.mu.Unlock()
 		return
 	}
-
 	w.running = false
 	if w.ticker != nil {
 		w.ticker.Stop()
 	}
-	close(w.doneCh)
+	w.mu.Unlock()
+
+	w.stopOnce.Do(func() { close(w.doneCh) })
 	log.Println("SyncWorker: detenido")
 }
 
-// run es el loop principal.
 func (w *SyncWorker) run() {
+	w.SyncNow()
+
+	w.mu.RLock()
+	ticker := w.ticker
+	w.mu.RUnlock()
+	if ticker == nil {
+		return
+	}
 	for {
 		select {
 		case <-w.doneCh:
 			return
-		case <-w.ticker.C:
+		case <-ticker.C:
 			if err := w.SyncNow(); err != nil {
 				log.Printf("SyncWorker: error en sync periódico: %v", err)
 			}
@@ -136,55 +179,270 @@ func (w *SyncWorker) run() {
 	}
 }
 
-// SyncNow fuerza una sincronización inmediata.
+// SyncNow fuerza un ciclo completo: latido → turnos → ventas → catálogo.
+// Nunca mantiene el mutex durante una llamada de red.
 func (w *SyncWorker) SyncNow() error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	if w.syncing {
+		w.mu.Unlock()
+		return nil // ya hay un ciclo en curso
+	}
+	client := w.client
+	w.syncing = true
+	w.lastAttempt = time.Now()
+	w.mu.Unlock()
 
-	if w.client == nil {
+	defer func() {
+		w.mu.Lock()
+		w.syncing = false
+		w.mu.Unlock()
+	}()
+
+	if client == nil {
 		return nil
 	}
 
-	// Verificar conexión
-	connected, err := w.client.CheckConnection()
-	if err != nil || !connected {
-		w.connected = false
+	// 1. Latido. Si falla, la caja sigue vendiendo; no es un error fatal.
+	info, err := client.Ping()
+	if err != nil {
+		w.setOffline(err)
+		return nil
+	}
+	w.setOnline(info)
+
+	// 2. Turnos pendientes (apertura y cierre) antes que las ventas.
+	w.syncPendingTurns(client)
+
+	// 3. Ventas pendientes.
+	if err := w.syncPendingSales(client); err != nil {
+		return err
+	}
+
+	// 4. Catálogo/clientes, solo cuando toca.
+	w.maybeDownloadCatalog(client)
+	return nil
+}
+
+// setOnline registra el latido y aprende la sucursal/empresa del servidor.
+func (w *SyncWorker) setOnline(info PingInfo) {
+	w.mu.Lock()
+	wasOnline := w.online
+	w.online = true
+	w.ping = info
+	w.hasPing = true
+	w.lastSuccess = time.Now()
+	w.lastError = ""
+	w.mu.Unlock()
+
+	if !wasOnline {
+		log.Printf("SyncWorker: en línea con %s (sucursal %d %q, api v%d)",
+			info.ServerVersion, info.BranchID, info.BranchName, info.APIVersion)
+	}
+
+	if w.config == nil {
+		return
+	}
+	changed := false
+	if info.BranchID > 0 && w.config.BranchID != info.BranchID {
+		w.config.BranchID = info.BranchID
+		changed = true
+	}
+	if info.BranchName != "" && w.config.BranchName != info.BranchName {
+		w.config.BranchName = info.BranchName
+		changed = true
+	}
+	if changed {
+		// Se persiste para que un reinicio sin red ya conozca su sucursal.
+		if err := w.config.SaveEnv(); err != nil {
+			log.Printf("SyncWorker: no se pudo guardar la sucursal en .env: %v", err)
+		} else {
+			log.Printf("SyncWorker: sucursal %d %q guardada en .env", w.config.BranchID, w.config.BranchName)
+		}
+	}
+
+	if info.Tenant != "" && w.config.Tenant != "" && info.Tenant != w.config.Tenant {
+		log.Printf("SyncWorker: AVISO la API key pertenece a la empresa %q pero POS_TENANT=%q; "+
+			"los datos se guardarán en %q. Corrija POS_TENANT en el .env si no es lo esperado.",
+			info.Tenant, w.config.Tenant, info.Tenant)
+	}
+}
+
+// setOffline marca la caja sin conexión, sin inundar el log.
+func (w *SyncWorker) setOffline(err error) {
+	w.mu.Lock()
+	wasOnline := w.online
+	w.online = false
+	w.lastError = err.Error()
+	w.mu.Unlock()
+
+	if wasOnline {
+		log.Printf("SyncWorker: sin conexión con ERPGo: %v (la caja sigue vendiendo)", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Turnos
+// ---------------------------------------------------------------------------
+
+// syncPendingTurns sube aperturas y cierres pendientes.
+func (w *SyncWorker) syncPendingTurns(client SyncClient) {
+	turns, err := w.db.GetPendingTurns()
+	if err != nil {
+		log.Printf("SyncWorker: no se pudieron leer turnos pendientes: %v", err)
+		return
+	}
+	for _, t := range turns {
+		if !t.OpenSynced {
+			res, err := client.SyncShiftOpen(w.openPayload(t))
+			if err != nil {
+				w.retryTurn(t, err)
+				continue
+			}
+			if err := w.db.MarkTurnOpenSynced(t.ID, res.RemoteID); err != nil {
+				log.Printf("SyncWorker: turno #%d subido pero no marcado: %v", t.ID, err)
+			} else {
+				log.Printf("SyncWorker: apertura del turno #%d confirmada (remoto %s)", t.ID, res.RemoteID)
+			}
+			t.OpenSynced = true
+			t.RemoteID = res.RemoteID
+		}
+
+		if t.Status == "closed" && !t.CloseSynced {
+			res, err := client.SyncShiftClose(w.closePayload(t))
+			if err != nil {
+				w.retryTurn(t, err)
+				continue
+			}
+			if err := w.db.MarkTurnCloseSynced(t.ID, res.RemoteID); err != nil {
+				log.Printf("SyncWorker: cierre del turno #%d subido pero no marcado: %v", t.ID, err)
+			} else {
+				log.Printf("SyncWorker: cierre del turno #%d confirmado (remoto %s)", t.ID, res.RemoteID)
+			}
+		}
+	}
+}
+
+func (w *SyncWorker) openPayload(t sqlite2.Turn) ShiftOpenData {
+	return ShiftOpenData{
+		TerminalID:     t.TerminalID,
+		LocalTurnID:    t.ID,
+		BranchID:       w.branchID(t.BranchID),
+		UserID:         t.UserID,
+		UserName:       t.UserName,
+		SupervisorID:   t.SupervisorID,
+		SupervisorName: t.SupervisorName,
+		OpeningVES:     t.InitialFund,
+		OpeningUSD:     t.InitialFundUSD,
+		OpenedAt:       t.OpenedAt.Format(time.RFC3339),
+		TillPurpose:    t.TillPurpose,
+		Notes:          t.Notes,
+	}
+}
+
+func (w *SyncWorker) closePayload(t sqlite2.Turn) ShiftCloseData {
+	closedAt := time.Now()
+	if t.ClosedAt != nil {
+		closedAt = *t.ClosedAt
+	}
+	return ShiftCloseData{
+		TerminalID:     t.TerminalID,
+		LocalTurnID:    t.ID,
+		BranchID:       w.branchID(t.BranchID),
+		UserID:         t.UserID,
+		UserName:       t.UserName,
+		SupervisorID:   t.SupervisorID,
+		SupervisorName: t.SupervisorName,
+		OpeningVES:     t.InitialFund,
+		OpeningUSD:     t.InitialFundUSD,
+		DeclaredVES:    t.DeclaredCash,
+		DeclaredUSD:    t.DeclaredCashUSD,
+		SystemVES:      t.SystemCash,
+		SystemUSD:      t.SystemCashUSD,
+		DifferenceVES:  t.Difference,
+		DifferenceUSD:  t.DifferenceUSD,
+		TotalSales:     t.TotalSales,
+		TotalRefunds:   t.TotalRefunds,
+		SalesCount:     t.SalesCount,
+		ClosureType:    t.ClosureType,
+		Notes:          t.Notes,
+		ClosedAt:       closedAt.Format(time.RFC3339),
+	}
+}
+
+func (w *SyncWorker) branchID(fallback int) int {
+	if fallback > 0 {
+		return fallback
+	}
+	if w.config != nil && w.config.BranchID > 0 {
+		return w.config.BranchID
+	}
+	return fallback
+}
+
+// retryTurn programa el siguiente intento con backoff.
+func (w *SyncWorker) retryTurn(t sqlite2.Turn, err error) {
+	attempts := t.SyncAttempts + 1
+	idx := attempts - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(retrySchedule) {
+		idx = len(retrySchedule) - 1
+	}
+	next := time.Now().Add(retrySchedule[idx])
+	if markErr := w.db.MarkTurnRetry(t.ID, attempts, err.Error(), next); markErr != nil {
+		log.Printf("SyncWorker: no se pudo programar reintento del turno #%d: %v", t.ID, markErr)
+		return
+	}
+	log.Printf("SyncWorker: turno #%d reintento %d en %v: %v", t.ID, attempts, retrySchedule[idx], err)
+}
+
+// ---------------------------------------------------------------------------
+// Ventas
+// ---------------------------------------------------------------------------
+
+func (w *SyncWorker) syncPendingSales(client SyncClient) error {
+	branchID := 0
+	if w.config != nil {
+		branchID = w.config.BranchID
+	}
+	if branchID == 0 {
+		// Sin sucursal el ERP rechaza la venta (branch_id obligatorio). No se
+		// marca error: se reintenta cuando el latido la descubra.
+		w.mu.Lock()
+		if w.lastError == "" {
+			w.lastError = "sucursal desconocida; esperando latido con /api/pos/ping"
+		}
+		w.mu.Unlock()
 		return nil
 	}
 
-	w.connected = true
-
-	// Obtener ventas pendientes en orden de timestamp
 	sales, err := w.db.GetPendingSales()
 	if err != nil {
 		return fmt.Errorf("obteniendo ventas pendientes: %w", err)
 	}
-
 	if len(sales) == 0 {
 		return nil
 	}
 
 	log.Printf("SyncWorker: sincronizando %d venta(s)", len(sales))
-
 	for _, sale := range sales {
-		if err := w.syncOneSale(sale.LocalID); err != nil {
+		if err := w.syncOneSale(client, sale.LocalID, branchID); err != nil {
 			log.Printf("SyncWorker: error en venta #%d: %v", sale.LocalID, err)
 			if handlerErr := w.handleSyncError(sale.LocalID, err); handlerErr != nil {
 				log.Printf("SyncWorker: error programando reintento: %v", handlerErr)
 			}
 		}
 	}
-
 	return nil
 }
 
 // syncOneSale sincroniza una sola venta con el servidor.
-func (w *SyncWorker) syncOneSale(localID int64) error {
+func (w *SyncWorker) syncOneSale(client SyncClient, localID int64, branchID int) error {
 	sale, err := w.db.GetSaleByLocalID(localID)
 	if err != nil {
 		return fmt.Errorf("obteniendo venta %d: %w", localID, err)
 	}
-
 	if sale.Status == "synced" {
 		return nil
 	}
@@ -193,15 +451,19 @@ func (w *SyncWorker) syncOneSale(localID int64) error {
 	if err != nil {
 		return fmt.Errorf("obteniendo items de venta %d: %w", localID, err)
 	}
-
 	payments, err := w.db.GetSalePaymentsByLocalID(localID)
 	if err != nil {
 		return fmt.Errorf("obteniendo pagos de venta %d: %w", localID, err)
 	}
 
+	terminalID := sale.TerminalID
+	if terminalID == "" && w.config != nil {
+		terminalID = w.config.TerminalID
+	}
+
 	saleData := SaleData{
-		TerminalID:   sale.TerminalID,
-		BranchID:     w.config.BranchID,
+		TerminalID:   terminalID,
+		BranchID:     branchID,
 		SaleLocalID:  fmt.Sprintf("local-%d", sale.LocalID),
 		CustomerRIF:  sale.CustomerRIF,
 		CustomerName: sale.CustomerName,
@@ -220,7 +482,6 @@ func (w *SyncWorker) syncOneSale(localID int64) error {
 			TaxRate:     item.TaxRate,
 		})
 	}
-
 	for _, payment := range payments {
 		saleData.Payments = append(saleData.Payments, SalePayment{
 			Method:    payment.Method,
@@ -229,40 +490,48 @@ func (w *SyncWorker) syncOneSale(localID int64) error {
 		})
 	}
 
-	remoteID, fiscalNumber, err := w.client.SyncSale(saleData)
+	remoteID, fiscalNumber, err := client.SyncSale(saleData)
 	if err != nil {
 		return fmt.Errorf("enviando al servidor: %w", err)
 	}
-
 	if err := w.db.MarkSaleSynced(localID, remoteID); err != nil {
 		return fmt.Errorf("marcando como sincronizada: %w", err)
 	}
-
 	if fiscalNumber != "" && fiscalNumber != sale.FiscalNumber {
 		if err := w.db.UpdateFiscalNumber(localID, fiscalNumber); err != nil {
 			log.Printf("SyncWorker: error actualizando fiscal number: %v", err)
 		}
 	}
 
+	w.mu.Lock()
 	w.totalSent++
+	w.mu.Unlock()
 	log.Printf("SyncWorker: venta #%d sincronizada (remoto: %s)", localID, remoteID)
 	return nil
 }
 
-// handleSyncError maneja un error de sincronización con backoff exponencial.
+// handleSyncError programa el siguiente intento de una venta.
+//
+// Regla de oro: un fallo TRANSITORIO (red, timeout, 5xx, 401, 429) nunca saca
+// la venta de la cola. La caja puede estar días sin servidor y al volver debe
+// subir todo. Solo un rechazo DEFINITIVO del servidor (4xx de validación: el
+// dato está mal) pasa a revisión manual, porque reintentarlo daría el mismo
+// error para siempre.
 func (w *SyncWorker) handleSyncError(localID int64, err error) error {
 	attempts, getErr := w.db.GetSyncAttempts(localID)
 	if getErr != nil {
 		return fmt.Errorf("obteniendo intentos: %w", getErr)
 	}
-
 	attempts++
 
-	if attempts >= maxRetries {
+	if IsPermanent(err) {
 		if markErr := w.db.MarkSaleManualReview(localID, err.Error()); markErr != nil {
 			return fmt.Errorf("marcando para revisión manual: %w", markErr)
 		}
-		log.Printf("SyncWorker: venta #%d marcada para revisión manual tras %d intentos", localID, attempts)
+		w.mu.Lock()
+		w.totalFailed++
+		w.mu.Unlock()
+		log.Printf("SyncWorker: venta #%d rechazada por el servidor (%v); queda en revisión manual", localID, err)
 		return nil
 	}
 
@@ -270,41 +539,69 @@ func (w *SyncWorker) handleSyncError(localID int64, err error) error {
 		return fmt.Errorf("actualizando reintento: %w", updateErr)
 	}
 
-	backoffIdx := attempts
-	if backoffIdx >= len(retrySchedule) {
-		backoffIdx = len(retrySchedule) - 1
+	idx := attempts
+	if idx >= len(retrySchedule) {
+		idx = len(retrySchedule) - 1
 	}
-	backoff := retrySchedule[backoffIdx]
-	nextAttempt := time.Now().Add(backoff)
-
-	if scheduleErr := w.db.ScheduleNextSync(localID, nextAttempt, err.Error()); scheduleErr != nil {
+	backoff := retrySchedule[idx]
+	if scheduleErr := w.db.ScheduleNextSync(localID, time.Now().Add(backoff), err.Error()); scheduleErr != nil {
 		return fmt.Errorf("programando reintento: %w", scheduleErr)
 	}
-
-	log.Printf("SyncWorker: venta #%d reintento %d programado en %v", localID, attempts, backoff)
+	log.Printf("SyncWorker: venta #%d reintento %d en %v (se conserva en la cola): %v",
+		localID, attempts, backoff, err)
 	return nil
 }
 
-// DownloadInventory descarga productos del servidor central.
-func (w *SyncWorker) DownloadInventory() error {
+// ---------------------------------------------------------------------------
+// Catálogo
+// ---------------------------------------------------------------------------
+
+// maybeDownloadCatalog baja catálogo y clientes si venció el intervalo.
+func (w *SyncWorker) maybeDownloadCatalog(client SyncClient) {
+	w.mu.RLock()
+	due := w.lastCatalog.IsZero() || time.Since(w.lastCatalog) >= w.catalogInterval
+	w.mu.RUnlock()
+	if !due {
+		return
+	}
+
+	if err := w.downloadInventory(client); err != nil {
+		log.Printf("SyncWorker: catálogo no actualizado: %v", err)
+		return
+	}
+	if err := w.downloadCustomers(client); err != nil {
+		log.Printf("SyncWorker: clientes no actualizados: %v", err)
+		return
+	}
+
 	w.mu.Lock()
-	client := w.client
+	w.lastCatalog = time.Now()
 	w.mu.Unlock()
+}
 
-	if client == nil {
+// DownloadInventory fuerza la descarga de productos.
+func (w *SyncWorker) DownloadInventory() error {
+	client, ok := w.GetClient()
+	if !ok {
 		return nil
 	}
+	return w.downloadInventory(client)
+}
 
-	connected, err := client.CheckConnection()
-	if err != nil || !connected {
+// DownloadCustomersList fuerza la descarga de clientes.
+func (w *SyncWorker) DownloadCustomersList() error {
+	client, ok := w.GetClient()
+	if !ok {
 		return nil
 	}
+	return w.downloadCustomers(client)
+}
 
+func (w *SyncWorker) downloadInventory(client SyncClient) error {
 	products, err := client.DownloadProducts()
 	if err != nil {
 		return fmt.Errorf("descargando productos: %w", err)
 	}
-
 	now := time.Now()
 	for _, pd := range products {
 		if pd.Code == "" {
@@ -322,51 +619,15 @@ func (w *SyncWorker) DownloadInventory() error {
 			log.Printf("SyncWorker: error guardando producto %s: %v", pd.Code, err)
 		}
 	}
-
 	log.Printf("SyncWorker: %d productos descargados", len(products))
 	return nil
 }
 
-// ReserveFiscalBlock reserva un bloque de números fiscales para esta caja.
-// Se llama al iniciar el POS y cuando el bloque actual se agota.
-func (w *SyncWorker) ReserveFiscalBlock() error {
-	w.mu.Lock()
-	client := w.fiscalBlock
-	w.mu.Unlock()
-
-	if client == nil {
-		return fmt.Errorf("fiscal block client not initialized")
-	}
-
-	block, err := client.ReserveBlock(w.config.BranchID, "FACT", 100)
-	if err != nil {
-		return fmt.Errorf("reserving fiscal block: %w", err)
-	}
-
-	log.Printf("SyncWorker: bloque fiscal reservado [%d-%d] (block_id=%d)", block.BlockStart, block.BlockEnd, block.BlockID)
-	return nil
-}
-
-// DownloadCustomersList descarga clientes del servidor central.
-func (w *SyncWorker) DownloadCustomersList() error {
-	w.mu.Lock()
-	client := w.client
-	w.mu.Unlock()
-
-	if client == nil {
-		return nil
-	}
-
-	connected, err := client.CheckConnection()
-	if err != nil || !connected {
-		return nil
-	}
-
+func (w *SyncWorker) downloadCustomers(client SyncClient) error {
 	customers, err := client.DownloadCustomers()
 	if err != nil {
 		return fmt.Errorf("descargando clientes: %w", err)
 	}
-
 	now := time.Now()
 	for _, cd := range customers {
 		if cd.RIF == "" {
@@ -383,7 +644,64 @@ func (w *SyncWorker) DownloadCustomersList() error {
 			log.Printf("SyncWorker: error guardando cliente %s: %v", cd.RIF, err)
 		}
 	}
-
 	log.Printf("SyncWorker: %d clientes descargados", len(customers))
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Estado y fiscal
+// ---------------------------------------------------------------------------
+
+// GetStatus devuelve la foto que pinta la barra de estado de la UI.
+func (w *SyncWorker) GetStatus() SyncStatus {
+	w.mu.RLock()
+	st := SyncStatus{
+		Online:          w.online,
+		Syncing:         w.syncing,
+		LastAttempt:     w.lastAttempt,
+		LastSuccess:     w.lastSuccess,
+		LastCatalogSync: w.lastCatalog,
+		LastError:       w.lastError,
+		SentSales:       w.totalSent,
+		FailedSales:     w.totalFailed,
+	}
+	if w.hasPing {
+		st.ServerTenant = w.ping.Tenant
+		st.APIVersion = w.ping.APIVersion
+		st.ServerVersion = w.ping.ServerVersion
+	}
+	if w.config != nil {
+		st.Tenant = w.config.Tenant
+		st.BranchID = w.config.BranchID
+		st.BranchName = w.config.BranchName
+	}
+	w.mu.RUnlock()
+
+	if w.db != nil {
+		st.PendingSales = w.db.CountPendingSales()
+		st.PendingTurns = w.db.CountPendingTurns()
+		st.ManualReview = w.db.CountManualReviewSales()
+	}
+	return st
+}
+
+// ReserveFiscalBlock reserva un bloque de números fiscales para esta caja.
+func (w *SyncWorker) ReserveFiscalBlock() error {
+	w.mu.RLock()
+	client := w.fiscalBlock
+	w.mu.RUnlock()
+
+	if client == nil {
+		return fmt.Errorf("fiscal block client not initialized")
+	}
+	branchID := 0
+	if w.config != nil {
+		branchID = w.config.BranchID
+	}
+	block, err := client.ReserveBlock(branchID, "FACT", 100)
+	if err != nil {
+		return fmt.Errorf("reserving fiscal block: %w", err)
+	}
+	log.Printf("SyncWorker: bloque fiscal reservado [%d-%d] (block_id=%d)", block.BlockStart, block.BlockEnd, block.BlockID)
 	return nil
 }

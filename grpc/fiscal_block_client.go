@@ -2,6 +2,7 @@ package grpc2
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,19 +13,48 @@ import (
 // FiscalBlockClient gestiona la reserva y consumo de bloques fiscales offline.
 // Cada caja recibe bloques exclusivos de números fiscales del servidor central.
 type FiscalBlockClient struct {
-	serverURL string
-	apiKey    string
+	serverURL  string
+	apiKey     string
+	tenant     string
 	terminalID string
 	httpClient *http.Client
 }
 
 // NewFiscalBlockClient crea un cliente de bloques fiscales.
 func NewFiscalBlockClient(serverURL, apiKey, terminalID string) *FiscalBlockClient {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 5
+	tr.MaxIdleConnsPerHost = 2
+	tr.IdleConnTimeout = 90 * time.Second
 	return &FiscalBlockClient{
 		serverURL:  serverURL,
 		apiKey:     apiKey,
 		terminalID: terminalID,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{Timeout: 10 * time.Second, Transport: tr},
+	}
+}
+
+// SetTenant fija la empresa que viaja en X-POS-Tenant.
+func (f *FiscalBlockClient) SetTenant(tenant string) { f.tenant = tenant }
+
+// SetTLSConfig aplica el TLS de la estación (CA propia o modo inseguro de LAN).
+func (f *FiscalBlockClient) SetTLSConfig(cfg *tls.Config) {
+	if cfg == nil {
+		return
+	}
+	tr := f.httpClient.Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = cfg
+	f.httpClient.Transport = tr
+}
+
+// headers añade la identidad de la caja a cada petición.
+func (f *FiscalBlockClient) headers(req *http.Request) {
+	req.Header.Set("X-API-Key", f.apiKey)
+	if f.terminalID != "" {
+		req.Header.Set("X-Terminal-ID", f.terminalID)
+	}
+	if f.tenant != "" {
+		req.Header.Set("X-POS-Tenant", f.tenant)
 	}
 }
 
@@ -69,7 +99,7 @@ func (f *FiscalBlockClient) ReserveBlock(branchID int, series string, blockSize 
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", f.apiKey)
+	f.headers(req)
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
@@ -112,7 +142,7 @@ func (f *FiscalBlockClient) ConsumeNumber(blockID, saleLocalID int64) (*ConsumeN
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", f.apiKey)
+	f.headers(req)
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
@@ -147,7 +177,7 @@ func (f *FiscalBlockClient) GetBlockStatus() (map[string]interface{}, error) {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 
-	req.Header.Set("X-API-Key", f.apiKey)
+	f.headers(req)
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {

@@ -19,7 +19,8 @@ package config
 //   - Hostname que no resolvemos (no es IP literal ni localhost) → se trata
 //     como público (se exige https). Prefiero pedir TLS de más a filtrar una
 //     key de menos; quien tenga DNS interno puede usar la IP o el flag
-//     PLAIN_HTTP_LAN=1 para declarar explícitamente que es una LAN de confianza.
+//     POS_ALLOW_PLAINTEXT=1 para declarar explícitamente que es una LAN de
+//     confianza (PLAIN_HTTP_LAN=1 se acepta como alias heredado).
 
 import (
 	"crypto/tls"
@@ -91,13 +92,13 @@ func ServerURLScheme(serverURL string) string {
 	return strings.ToLower(u.Scheme)
 }
 
-// ExigirTLS decide si este server_url requiere TLS y si el cliente debe
-// rechazarlo. Devuelve (requiereTLS, planeTextPermitido, error).
+// ExigirTLS decide si este server_url requiere TLS.
 //
 //   - host local  → no requiere TLS; http permitido.
 //   - host público→ requiere TLS; http se rechaza (error).
-//   - PLAIN_HTTP_LAN=1 → declara el operador que el destino es una LAN de
+//   - POS_ALLOW_PLAINTEXT=1 → declara el operador que el destino es una LAN de
 //     confianza y se permite http aunque no lo podamos detectar solos.
+//     PLAIN_HTTP_LAN=1 se mantiene como alias de instalaciones anteriores.
 func ExigirTLS(serverURL string) (requiereTLS bool, err error) {
 	host := ServerURLHost(serverURL)
 	if host == "" {
@@ -110,13 +111,22 @@ func ExigirTLS(serverURL string) (requiereTLS bool, err error) {
 	}
 
 	// Host que no podemos reconocer como local (público o DNS interno).
-	// Si el operador declara explícitamente que es una LAN de confianza con
-	// PLAIN_HTTP_LAN=1, se permite http. Si no, TLS obligatorio.
-	if os.Getenv("PLAIN_HTTP_LAN") == "1" {
+	// Si el operador declara explícitamente que es una LAN de confianza, se
+	// permite http. Si no, TLS obligatorio.
+	if plaintextAllowed() {
 		return false, nil
 	}
 
 	return true, nil
+}
+
+// plaintextAllowed centraliza el flag que permite http hacia un host que no
+// podemos clasificar como LAN. Hay dos nombres históricos; ambos valen.
+func plaintextAllowed() bool {
+	if os.Getenv("POS_ALLOW_PLAINTEXT") == "1" {
+		return true
+	}
+	return os.Getenv("PLAIN_HTTP_LAN") == "1"
 }
 
 // BuildTLSConfig construye el tls.Config del cliente HTTP.

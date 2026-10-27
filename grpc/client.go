@@ -1,74 +1,66 @@
-// Package grpc2 provides a SyncClient implementation for communicating
-// between the POS terminal and the ERPGo central server.
+// Package grpc2 implementa la comunicación entre la caja POS y el servidor
+// central ERPGo.
 //
-// Build tags:
-//   - Default (no tags): uses HTTP REST fallback (no external dependencies).
-//   - With -tags grpc: attempts gRPC connection; falls back to HTTP on failure.
+// El transporte real es HTTP(S) REST. El nombre del paquete es histórico: el
+// cliente gRPC (grpc_client.go) quedó sin uso porque el servidor exige la API
+// key en cada llamada y sus métodos de catálogo responden Unauthenticated. La
+// sincronización de ventas, turnos y catálogo va por /api/pos/*, que es la
+// superficie que el ERP mantiene para terminales.
 //
-// When the gRPC dependency is added to the POS go.mod, the grpc build tag
-// enables the gRPC code path. Until then, the HTTP fallback works standalone.
+// Reglas de oro:
+//   - Nada de red bloquea la venta: la caja escribe en SQLite y sale.
+//   - Toda petición lleva X-API-Key, X-Terminal-ID y X-POS-Tenant.
+//   - El latido es GET /api/pos/ping (barato), no una descarga de catálogo.
 package grpc2
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"os"
 	"strings"
-	"sync"
-	"time"
 )
 
 // ---------------------------------------------------------------------------
-// Message types (stand-ins for protobuf-generated types)
+// Tipos compartidos (contrato JSON con ERPGo)
 // ---------------------------------------------------------------------------
 
-// SaleData represents a completed sale to sync to the central server.
+// SaleData representa una venta terminada que hay que subir al central.
 type SaleData struct {
-	TerminalID   string       `json:"terminal_id"`
-	BranchID     int          `json:"branch_id"`
-	SaleLocalID  string       `json:"sale_local_id"`
-	Items        []SaleItem   `json:"items"`
+	TerminalID   string        `json:"terminal_id"`
+	BranchID     int           `json:"branch_id"`
+	SaleLocalID  string        `json:"sale_local_id"`
+	Items        []SaleItem    `json:"items"`
 	Payments     []SalePayment `json:"payments"`
-	CustomerRIF  string       `json:"customer_rif"`
-	CustomerName string       `json:"customer_name"`
-	Subtotal     float64      `json:"subtotal"`
-	Total        float64      `json:"total"`
-	Tax          float64      `json:"tax"`
-	FiscalNumber string       `json:"fiscal_number"`
+	CustomerRIF  string        `json:"customer_rif"`
+	CustomerName string        `json:"customer_name"`
+	Subtotal     float64       `json:"subtotal"`
+	Total        float64       `json:"total"`
+	Tax          float64       `json:"tax"`
+	FiscalNumber string        `json:"fiscal_number"`
 }
 
-// SaleItem is a single line item within a sale.
+// SaleItem es una línea de la venta.
 type SaleItem struct {
-	ProductCode     string  `json:"product_code"`
-	SKU             string  `json:"sku"`
-	Description     string  `json:"description"`
-	Quantity        float64 `json:"quantity"`
-	UnitPrice       float64 `json:"unit_price"`
-	DiscountPct     float64 `json:"discount_pct"`
-	TaxRate         float64 `json:"tax_rate"`
-	FiscalRequired  bool    `json:"fiscal_required"`
+	ProductCode    string  `json:"product_code"`
+	SKU            string  `json:"sku"`
+	Description    string  `json:"description"`
+	Quantity       float64 `json:"quantity"`
+	UnitPrice      float64 `json:"unit_price"`
+	DiscountPct    float64 `json:"discount_pct"`
+	TaxRate        float64 `json:"tax_rate"`
+	FiscalRequired bool    `json:"fiscal_required"`
 }
 
-// SalePayment represents a payment for a sale.
+// SalePayment es un pago de la venta.
 type SalePayment struct {
 	Method    string  `json:"method"`
 	Amount    float64 `json:"amount"`
 	Reference string  `json:"reference"`
 }
 
-// Discount represents a discount applied to a sale.
-type Discount struct {
-	Type   string  `json:"type"`
-	Amount float64 `json:"amount"`
-}
-
-// CustomerData represents customer data for a sale or sync.
+// CustomerData es un cliente del catálogo del ERP.
 type CustomerData struct {
 	RIF     string `json:"rif"`
 	Name    string `json:"name"`
@@ -76,7 +68,7 @@ type CustomerData struct {
 	Phone   string `json:"phone"`
 }
 
-// ProductData mirrors the server's product catalog entry.
+// ProductData es un producto del catálogo del ERP.
 type ProductData struct {
 	Code    string  `json:"code"`
 	Name    string  `json:"name"`
@@ -85,15 +77,17 @@ type ProductData struct {
 	Stock   float64 `json:"stock"`
 }
 
-// SyncResponse is returned after a sync operation.
+// SyncResponse es la respuesta de /api/pos/sync/sale.
 type SyncResponse struct {
 	Success      bool   `json:"success"`
 	RemoteID     string `json:"remote_id"`
+	Status       string `json:"status"`
 	FiscalNumber string `json:"fiscal_number"`
 	Message      string `json:"message"`
+	Error        string `json:"error,omitempty"`
 }
 
-// BranchInfo holds branch details returned after API key validation.
+// BranchInfo es la sucursal que el servidor reconoce para una API key.
 type BranchInfo struct {
 	BranchID   int    `json:"branch_id"`
 	BranchName string `json:"branch_name"`
@@ -101,553 +95,188 @@ type BranchInfo struct {
 	ServerTime int64  `json:"server_time"`
 }
 
+// PingInfo es la respuesta de GET /api/pos/ping. Certifica en una sola llamada
+// barata que la caja habla con la empresa/sucursal correcta.
+type PingInfo struct {
+	Success       bool   `json:"success"`
+	APIVersion    int    `json:"api_version"`
+	Tenant        string `json:"tenant"`
+	BranchID      int    `json:"branch_id"`
+	BranchName    string `json:"branch_name"`
+	TerminalID    string `json:"terminal_id"`
+	ServerTime    string `json:"server_time"`
+	ServerUnix    int64  `json:"server_unix"`
+	ServerVersion string `json:"server_version"`
+}
+
+// ShiftOpenData es la apertura de turno tal como quedó en SQLite, sin red.
+type ShiftOpenData struct {
+	TerminalID     string  `json:"terminal_id"`
+	LocalTurnID    int64   `json:"local_turn_id"`
+	BranchID       int     `json:"branch_id"`
+	UserID         string  `json:"user_id"`
+	UserName       string  `json:"user_name"`
+	SupervisorID   string  `json:"supervisor_id"`
+	SupervisorName string  `json:"supervisor_name"`
+	OpeningVES     float64 `json:"opening_ves"`
+	OpeningUSD     float64 `json:"opening_usd"`
+	OpenedAt       string  `json:"opened_at"`
+	TillPurpose    string  `json:"till_purpose"`
+	Notes          string  `json:"notes"`
+}
+
+// ShiftCloseData es el cierre de turno calculado por la caja.
+type ShiftCloseData struct {
+	TerminalID     string  `json:"terminal_id"`
+	LocalTurnID    int64   `json:"local_turn_id"`
+	BranchID       int     `json:"branch_id"`
+	UserID         string  `json:"user_id"`
+	UserName       string  `json:"user_name"`
+	SupervisorID   string  `json:"supervisor_id"`
+	SupervisorName string  `json:"supervisor_name"`
+	OpeningVES     float64 `json:"opening_ves"`
+	OpeningUSD     float64 `json:"opening_usd"`
+	DeclaredVES    float64 `json:"declared_ves"`
+	DeclaredUSD    float64 `json:"declared_usd"`
+	SystemVES      float64 `json:"system_ves"`
+	SystemUSD      float64 `json:"system_usd"`
+	DifferenceVES  float64 `json:"difference_ves"`
+	DifferenceUSD  float64 `json:"difference_usd"`
+	TotalSales     float64 `json:"total_sales"`
+	TotalRefunds   float64 `json:"total_refunds"`
+	SalesCount     int     `json:"sales_count"`
+	ClosureType    string  `json:"closure_type"`
+	Notes          string  `json:"notes"`
+	ClosedAt       string  `json:"closed_at"`
+	RemoteSession  int     `json:"remote_session_id"`
+}
+
+// ShiftSyncResult confirma que el servidor guardó la apertura/cierre. La caja
+// solo borra el turno de su cola con Success=true.
+type ShiftSyncResult struct {
+	Success       bool   `json:"success"`
+	RemoteID      string `json:"remote_id"`
+	SessionID     int    `json:"session_id,omitempty"`
+	AlreadyExists bool   `json:"already_exists"`
+	Message       string `json:"message,omitempty"`
+}
+
 // ---------------------------------------------------------------------------
-// SyncClient interface
+// Contrato del cliente
 // ---------------------------------------------------------------------------
 
-// SyncClient defines the contract for server synchronization operations.
+// SyncClient define lo que el SyncWorker necesita del servidor.
 type SyncClient interface {
 	Connect(ctx context.Context) error
 	Close() error
 	CheckConnection() (bool, error)
+	Ping() (PingInfo, error)
 	ValidateAPIKey() (bool, BranchInfo, error)
 	SyncSale(sale SaleData) (remoteID string, fiscalNumber string, err error)
 	DownloadProducts() ([]ProductData, error)
 	DownloadCustomers() ([]CustomerData, error)
-	ShiftOpen(terminalID string, openingAmount, openingAmountUSD float64) (remoteID string, err error)
-	ShiftClose(terminalID string, expectedBalance, expectedBalanceUSD float64, closeNote, closureType, supervisorID, supervisorCode string) (remoteID string, err error)
-	ShiftStatus(terminalID string) (map[string]interface{}, error)
+	SyncShiftOpen(p ShiftOpenData) (ShiftSyncResult, error)
+	SyncShiftClose(p ShiftCloseData) (ShiftSyncResult, error)
+	ShiftStatus(terminalID string) ([]map[string]interface{}, error)
 }
 
 // ---------------------------------------------------------------------------
-// Client struct
+// Helpers
 // ---------------------------------------------------------------------------
 
-// Client implements SyncClient with an HTTP REST fallback.
-// When built with the "grpc" tag, it also manages a gRPC connection.
-type Client struct {
-	mu         sync.RWMutex
-	serverURL  string
-	apiKey     string
-	terminalID string
-	httpClient *http.Client
-
-	// gRPC fields (used only when built with -tags grpc)
-	// conn *grpc.ClientConn
-
-	// Reconnection state
-	lastAttempt time.Time
-	reconnectCh chan struct{}
-	closeCh     chan struct{}
-	closed      bool
-}
-
-// ---------------------------------------------------------------------------
-// Constructor
-// ---------------------------------------------------------------------------
-
-// apiURL construye una URL del API a partir del serverURL.
-// Maneja tanto URLs con scheme (http://host) como sin scheme (host:port).
+// apiURL construye una URL del API a partir de serverURL. Acepta tanto una base
+// con scheme (http://host) como una autoridad suelta (host:port); en el segundo
+// caso asume http:// porque NormalizeServerURL ya decidió el scheme antes.
 func apiURL(serverURL, path string) string {
 	base := strings.TrimRight(serverURL, "/")
-	// Si ya tiene scheme, usar tal cual
-	if len(base) > 7 && base[:7] == "http://" {
-		// ok
-	} else if len(base) > 8 && base[:8] == "https://" {
-		// ok
-	} else {
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "http://" + base
 	}
-	return fmt.Sprintf("%s%s", base, path)
+	return base + path
 }
 
-// NewClient creates a new Client with the given server URL, API key, and terminal ID.
-func NewClient(serverURL, apiKey, terminalID string) (*Client, error) {
-	if serverURL == "" {
-		return nil, errors.New("serverURL cannot be empty")
-	}
-	if apiKey == "" {
-		return nil, errors.New("apiKey cannot be empty")
-	}
-	if terminalID == "" {
-		return nil, errors.New("terminalID cannot be empty")
-	}
-
-	// Configure HTTP client with connection pooling and timeouts
-	transport := &http.Transport{
-		MaxIdleConns:        10,
-		MaxIdleConnsPerHost: 5,
-		IdleConnTimeout:     90 * time.Second,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		// NOTE: For production, configure TLS here:
-		// TLSClientConfig: &tls.Config{
-		//     RootCAs:    certPool,
-		//     MinVersion: tls.VersionTLS12,
-		// },
-	}
-
-	c := &Client{
-		serverURL:   serverURL,
-		apiKey:      apiKey,
-		terminalID:  terminalID,
-		reconnectCh: make(chan struct{}, 1),
-		closeCh:     make(chan struct{}),
-		httpClient: &http.Client{
-			Timeout:   30 * time.Second,
-			Transport: transport,
-		},
-	}
-
-	return c, nil
-}
-
-// ---------------------------------------------------------------------------
-// Connection management
-// ---------------------------------------------------------------------------
-
-// Connect verifies the server is reachable and validates the API key.
-// It is safe to call multiple times; subsequent calls are no-ops if already connected.
-func (c *Client) Connect(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return errors.New("client is closed")
-	}
-
-	// Try a lightweight ping to verify connectivity
-	ok, err := c.CheckConnection()
-	if err != nil {
-		return fmt.Errorf("connect: check connection failed: %w", err)
-	}
-	if !ok {
-		return errors.New("connect: server unreachable")
-	}
-
-	return nil
-}
-
-// Close releases all resources and marks the client as closed.
-// After Close, no other method should be called.
-func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return nil
-	}
-
-	c.closed = true
-	close(c.closeCh)
-	c.httpClient.CloseIdleConnections()
-
-	return nil
-}
-
-// isClosed reports whether the client has been closed.
-func (c *Client) isClosed() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.closed
-}
-
-// ---------------------------------------------------------------------------
-// Health check
-// ---------------------------------------------------------------------------
-
-// CheckConnection pings the server to verify connectivity.
-// Returns true if the server responds with 200 OK.
-func (c *Client) CheckConnection() (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	url := apiURL(c.serverURL, "/api/pos/products")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return false, fmt.Errorf("CheckConnection: %w", err)
-	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return false, nil // unreachable, but not a hard error
-	}
-	defer resp.Body.Close()
-
-	return resp.StatusCode == http.StatusOK, nil
-}
-
-// ---------------------------------------------------------------------------
-// API key validation
-// ---------------------------------------------------------------------------
-
-// ValidateAPIKey checks the stored API key against the server and returns
-// branch information on success.
-func (c *Client) ValidateAPIKey() (bool, BranchInfo, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	url := apiURL(c.serverURL, "/api/pos/validate-key")
-	body := []byte(fmt.Sprintf(`{"api_key":"%s"}`, c.apiKey))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return false, BranchInfo{}, fmt.Errorf("ValidateAPIKey: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return false, BranchInfo{}, fmt.Errorf("ValidateAPIKey: request failed: %w", err)
-	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return false, BranchInfo{}, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, BranchInfo{}, fmt.Errorf("ValidateAPIKey: unexpected status %d", resp.StatusCode)
-	}
-
-	var info BranchInfo
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		return false, BranchInfo{}, fmt.Errorf("ValidateAPIKey: decode: %w", err)
-	}
-
-	return true, info, nil
-}
-
-// ---------------------------------------------------------------------------
-// Sale synchronization
-// ---------------------------------------------------------------------------
-
-// SyncSale sends a completed sale to the central server.
-// Returns the remote sale ID and fiscal number (if applicable).
-func (c *Client) SyncSale(sale SaleData) (remoteID string, fiscalNumber string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	body, err := json.Marshal(sale)
-	if err != nil {
-		return "", "", fmt.Errorf("SyncSale: marshal: %w", err)
-	}
-
-	url := apiURL(c.serverURL, "/api/pos/sync/sale")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", "", fmt.Errorf("SyncSale: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", "", fmt.Errorf("SyncSale: request failed: %w", err)
-	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		bodyText, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", "", fmt.Errorf("SyncSale: status %d: %s", resp.StatusCode, string(bodyText))
-	}
-
-	var result SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", "", fmt.Errorf("SyncSale: decode: %w", err)
-	}
-
-	if !result.Success {
-		return "", "", fmt.Errorf("SyncSale: server rejected: %s", result.Message)
-	}
-
-	return result.RemoteID, result.FiscalNumber, nil
-}
-
-// ---------------------------------------------------------------------------
-// Product download
-// ---------------------------------------------------------------------------
-
-// DownloadProducts fetches the current product catalog from the server.
-func (c *Client) DownloadProducts() ([]ProductData, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	url := apiURL(c.serverURL, "/api/pos/products")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("DownloadProducts: %w", err)
-	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("DownloadProducts: request failed: %w", err)
-	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		bodyText, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("DownloadProducts: status %d: %s", resp.StatusCode, string(bodyText))
-	}
-
-	var products []ProductData
-	if err := json.NewDecoder(resp.Body).Decode(&products); err != nil {
-		return nil, fmt.Errorf("DownloadProducts: decode: %w", err)
-	}
-
-	return products, nil
-}
-
-// ---------------------------------------------------------------------------
-// Customer download
-// ---------------------------------------------------------------------------
-
-// DownloadCustomers fetches the customer list from the server.
-func (c *Client) DownloadCustomers() ([]CustomerData, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	url := apiURL(c.serverURL, "/api/pos/customers")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("DownloadCustomers: %w", err)
-	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("DownloadCustomers: request failed: %w", err)
-	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		bodyText, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("DownloadCustomers: status %d: %s", resp.StatusCode, string(bodyText))
-	}
-
-	var customers []CustomerData
-	if err := json.NewDecoder(resp.Body).Decode(&customers); err != nil {
-		return nil, fmt.Errorf("DownloadCustomers: decode: %w", err)
-	}
-
-	return customers, nil
-}
-
-// ---------------------------------------------------------------------------
-// Reconnection helper
-// ---------------------------------------------------------------------------
-
-// reconnect notifies the background reconnection goroutine.
-// It is non-blocking; if a reconnect is already pending, it is a no-op.
-func (c *Client) reconnect() {
-	select {
-	case c.reconnectCh <- struct{}{}:
-	default:
-	}
-}
-
-// ReconnectLoop runs a background goroutine that attempts to re-establish
-// connection after failures. It stops when the client is closed.
-//
-// Example usage:
-//
-//	go client.ReconnectLoop()
-func (c *Client) ReconnectLoop() {
-	const maxBackoff = 5 * time.Minute
-	backoff := time.Second
-
-	for {
-		select {
-		case <-c.closeCh:
-			return
-		case <-c.reconnectCh:
-		}
-
-		for {
-			if c.isClosed() {
-				return
-			}
-
-			c.mu.Lock()
-			c.lastAttempt = time.Now()
-			c.mu.Unlock()
-
-			ok, err := c.CheckConnection()
-			if err == nil && ok {
-				backoff = time.Second // reset on success
-				break
-			}
-
-			select {
-			case <-c.closeCh:
-				return
-			case <-time.After(backoff):
-			}
-
-			// Exponential backoff with cap
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-// drainBody reads and discards the response body so the connection can be reused.
+// drainBody lee y descarta el body para poder reutilizar la conexión.
 func drainBody(body io.ReadCloser) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, 8*1024))
 	_ = body.Close()
 }
 
-// ---------------------------------------------------------------------------
-// Ensure Client satisfies SyncClient at compile time
-// ---------------------------------------------------------------------------
+// decodeJSONNumber convierte un valor JSON numérico o de texto en string.
+//
+// ERPGo devuelve user_id como número; versiones antiguas lo devolvían como
+// texto. Un struct con `UserID string` fallaba con "cannot unmarshal number".
+// Decodificar a json.RawMessage acepta ambas formas.
+func decodeJSONNumber(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return ""
+	}
+	s = strings.Trim(s, `"`)
+	return s
+}
 
-var _ SyncClient = (*Client)(nil)
-
 // ---------------------------------------------------------------------------
-// Sentinel errors
+// Errores centinela
 // ---------------------------------------------------------------------------
 
 var (
-	ErrClientClosed = errors.New("grpc2: client is closed")
-	ErrTimeout      = errors.New("grpc2: request timed out")
-	ErrUnauthorized = errors.New("grpc2: invalid API key")
+	ErrClientClosed = errors.New("grpc2: cliente cerrado")
+	ErrTimeout      = errors.New("grpc2: tiempo de espera agotado")
+	ErrUnauthorized = errors.New("grpc2: API key inválida")
+	ErrTenant       = errors.New("grpc2: la empresa declarada no coincide con la del servidor")
 )
 
-// init runs package-level validation.
-func init() {
-	// Verify that required environment hints are documented.
-	_ = os.Getenv("POS_SERVER_URL") // documented but not required at init
+// HTTPError conserva el código de estado del ERP. El worker lo usa para
+// distinguir un rechazo definitivo (4xx: reintentar no arregla el dato) de un
+// fallo transitorio (5xx, timeout, red): una venta nunca se abandona por un
+// error temporal, aunque el servidor esté caído horas.
+type HTTPError struct {
+	Op   string
+	Code int
+	Body string
 }
 
-// ShiftOpen abre un turno en ERPGo vía HTTP.
-func (c *Client) ShiftOpen(terminalID string, openingAmount, openingAmountUSD float64) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"terminal_id":       terminalID,
-		"opening_amount":    openingAmount,
-		"opening_amount_usd": openingAmountUSD,
-	})
-
-	url := apiURL(c.serverURL, "/api/pos/shift/open")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
+func (e *HTTPError) Error() string {
+	text := strings.TrimSpace(e.Body)
+	if len(text) > 300 {
+		text = text[:300] + "…"
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("shift open: %w", err)
+	if text == "" {
+		return fmt.Sprintf("%s: HTTP %d", e.Op, e.Code)
 	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		bodyText, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("shift open HTTP %d: %s", resp.StatusCode, string(bodyText))
-	}
-
-	var result SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("decode: %w", err)
-	}
-	if !result.Success {
-		return "", fmt.Errorf("server rejected shift open: %s", result.Message)
-	}
-	return result.RemoteID, nil
+	return fmt.Sprintf("%s: HTTP %d: %s", e.Op, e.Code, text)
 }
 
-// ShiftClose cierra un turno en ERPGo vía HTTP.
-func (c *Client) ShiftClose(terminalID string, expectedBalance, expectedBalanceUSD float64, closeNote, closureType, supervisorID, supervisorCode string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	body, _ := json.Marshal(map[string]interface{}{
-		"terminal_id":          terminalID,
-		"expected_balance":     expectedBalance,
-		"expected_balance_usd": expectedBalanceUSD,
-		"close_note":           closeNote,
-		"closure_type":         closureType,
-		"supervisor_id":        supervisorID,
-		"supervisor_code":      supervisorCode,
-	})
-
-	url := apiURL(c.serverURL, "/api/pos/shift/close")
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return "", err
+// Permanent indica que reintentar la misma petición no cambiará el resultado
+// (datos inválidos, recurso inexistente). 408 y 429 son transitorios: la caja
+// debe esperar y reintentar.
+func (e *HTTPError) Permanent() bool {
+	if e.Code < 400 || e.Code >= 500 {
+		return false
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("shift close: %w", err)
-	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		bodyText, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("shift close HTTP %d: %s", resp.StatusCode, string(bodyText))
-	}
-
-	var result SyncResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("decode: %w", err)
-	}
-	if !result.Success {
-		return "", fmt.Errorf("server rejected shift close: %s", result.Message)
-	}
-	return result.RemoteID, nil
+	return e.Code != 408 && e.Code != 429
 }
 
-// ShiftStatus consulta el estado del turno.
-func (c *Client) ShiftStatus(terminalID string) (map[string]interface{}, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	url := fmt.Sprintf("%s/api/pos/shift/status?terminal_id=%s", c.serverURL, terminalID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
+// IsPermanent clasifica un error de sincronización.
+//
+// Un 401/403 NO es permanente: la API key puede corregirse en el .env y la
+// cola debe seguir esperando. Solo un 4xx de validación (400, 404, 409, 422…)
+// deja la venta en revisión manual.
+func IsPermanent(err error) bool {
+	if err == nil {
+		return false
 	}
-	req.Header.Set("X-API-Key", c.apiKey)
-	req.Header.Set("X-Terminal-ID", c.terminalID)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("shift status: %w", err)
+	if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrTenant) {
+		return false
 	}
-	defer drainBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		bodyText, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("shift status HTTP %d: %s", resp.StatusCode, string(bodyText))
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return he.Permanent()
 	}
+	return false
+}
 
-	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-	return result, nil
+// errStatus construye un error legible con el cuerpo del servidor.
+func errStatus(op string, code int, body []byte) error {
+	return &HTTPError{Op: op, Code: code, Body: string(body)}
 }

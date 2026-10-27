@@ -4,45 +4,97 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
 // Turn represents a cash register shift (turno de caja).
+//
+// Se guarda completo en local, con VES y USD, porque la caja puede estar sin
+// red todo el turno. El ERP recibe este mismo contenido al reconectar; nada se
+// reconstruye en el servidor a partir de las ventas.
 type Turn struct {
-	ID            int64      `json:"id"`
-	TerminalID    string     `json:"terminal_id"`
-	BranchID      int        `json:"branch_id"`
-	UserID        string     `json:"user_id"`
-	UserName      string     `json:"user_name"`
-	OpenedAt      time.Time  `json:"opened_at"`
-	ClosedAt      *time.Time `json:"closed_at"`
-	InitialFund   float64    `json:"initial_fund"`
-	DeclaredCash  float64    `json:"declared_cash"`
-	DeclaredCard  float64    `json:"declared_card"`
-	SystemCash    float64    `json:"system_cash"`
-	SystemCard    float64    `json:"system_card"`
-	Difference    float64    `json:"difference"`
-	TotalSales    float64    `json:"total_sales"`
-	TotalRefunds  float64    `json:"total_refunds"`
-	SalesCount    int        `json:"sales_count"`
-	Status        string     `json:"status"`
-	Notes         string     `json:"notes"`
+	ID             int64      `json:"id"`
+	LocalUUID      string     `json:"local_uuid"`
+	TerminalID     string     `json:"terminal_id"`
+	BranchID       int        `json:"branch_id"`
+	UserID         string     `json:"user_id"`
+	UserName       string     `json:"user_name"`
+	SupervisorID   string     `json:"supervisor_id"`
+	SupervisorName string     `json:"supervisor_name"`
+	OpenedAt       time.Time  `json:"opened_at"`
+	ClosedAt       *time.Time `json:"closed_at"`
+
+	InitialFund    float64 `json:"initial_fund"`
+	InitialFundUSD float64 `json:"initial_fund_usd"`
+
+	DeclaredCash    float64 `json:"declared_cash"`
+	DeclaredCashUSD float64 `json:"declared_cash_usd"`
+	DeclaredCard    float64 `json:"declared_card"`
+
+	// SystemCash/SystemCashUSD son el EFECTIVO ESPERADO en el cajón:
+	// fondo inicial + ventas en efectivo. No solo las ventas.
+	SystemCash    float64 `json:"system_cash"`
+	SystemCashUSD float64 `json:"system_cash_usd"`
+	SystemCard    float64 `json:"system_card"`
+
+	Difference    float64 `json:"difference"`
+	DifferenceUSD float64 `json:"difference_usd"`
+
+	TotalSales   float64 `json:"total_sales"`
+	TotalRefunds float64 `json:"total_refunds"`
+	SalesCount   int     `json:"sales_count"`
+
+	Status      string `json:"status"`
+	ClosureType string `json:"closure_type"`
+	TillPurpose string `json:"till_purpose"`
+	Notes       string `json:"notes"`
+
+	// Estado de sincronización con ERPGo. Apertura y cierre se confirman por
+	// separado: un turno puede haber subido su apertura y seguir abierto.
+	OpenSynced    bool       `json:"open_synced"`
+	CloseSynced   bool       `json:"close_synced"`
+	RemoteID      string     `json:"remote_id"`
+	SyncAttempts  int        `json:"sync_attempts"`
+	LastSyncError string     `json:"last_sync_error"`
+	NextAttempt   *time.Time `json:"next_attempt"`
 }
 
-// =============================================================================
-// Internal helpers
-// =============================================================================
+// turnColumns es el orden exacto que espera scanTurn. Tenerlo en un solo sitio
+// evita el clásico "scan argument count mismatch" al añadir una columna.
+const turnColumns = `id, COALESCE(local_uuid,''), terminal_id, COALESCE(branch_id,0),
+	COALESCE(user_id,''), COALESCE(user_name,''), COALESCE(supervisor_id,''), COALESCE(supervisor_name,''),
+	opened_at, closed_at,
+	COALESCE(initial_fund,0), COALESCE(initial_fund_usd,0),
+	COALESCE(declared_cash,0), COALESCE(declared_cash_usd,0), COALESCE(declared_card,0),
+	COALESCE(system_cash,0), COALESCE(system_cash_usd,0), COALESCE(system_card,0),
+	COALESCE(difference,0), COALESCE(difference_usd,0),
+	COALESCE(total_sales,0), COALESCE(total_refunds,0), COALESCE(sales_count,0),
+	COALESCE(status,'open'), COALESCE(closure_type,''), COALESCE(till_purpose,''), COALESCE(notes,''),
+	COALESCE(open_synced,0), COALESCE(close_synced,0), COALESCE(remote_id,''),
+	COALESCE(sync_attempts,0), COALESCE(last_sync_error,''), next_attempt`
 
-// turnFromRow scans a Turn from a sql.Row.
-func turnFromRow(row *sql.Row) (Turn, error) {
+type rowScanner interface {
+	Scan(dest ...interface{}) error
+}
+
+func scanTurn(row rowScanner) (Turn, error) {
 	var t Turn
-	var closedAt sql.NullTime
-	var notes sql.NullString
+	var closedAt, nextAttempt sql.NullTime
+	var openSynced, closeSynced int
+
 	err := row.Scan(
-		&t.ID, &t.TerminalID, &t.BranchID, &t.UserID, &t.UserName,
-		&t.OpenedAt, &closedAt, &t.InitialFund, &t.DeclaredCash, &t.DeclaredCard,
-		&t.SystemCash, &t.SystemCard, &t.Difference, &t.TotalSales, &t.TotalRefunds,
-		&t.SalesCount, &t.Status, &notes,
+		&t.ID, &t.LocalUUID, &t.TerminalID, &t.BranchID,
+		&t.UserID, &t.UserName, &t.SupervisorID, &t.SupervisorName,
+		&t.OpenedAt, &closedAt,
+		&t.InitialFund, &t.InitialFundUSD,
+		&t.DeclaredCash, &t.DeclaredCashUSD, &t.DeclaredCard,
+		&t.SystemCash, &t.SystemCashUSD, &t.SystemCard,
+		&t.Difference, &t.DifferenceUSD,
+		&t.TotalSales, &t.TotalRefunds, &t.SalesCount,
+		&t.Status, &t.ClosureType, &t.TillPurpose, &t.Notes,
+		&openSynced, &closeSynced, &t.RemoteID,
+		&t.SyncAttempts, &t.LastSyncError, &nextAttempt,
 	)
 	if err != nil {
 		return t, err
@@ -50,62 +102,45 @@ func turnFromRow(row *sql.Row) (Turn, error) {
 	if closedAt.Valid {
 		t.ClosedAt = &closedAt.Time
 	}
-	if notes.Valid {
-		t.Notes = notes.String
+	if nextAttempt.Valid {
+		t.NextAttempt = &nextAttempt.Time
 	}
+	t.OpenSynced = openSynced != 0
+	t.CloseSynced = closeSynced != 0
 	return t, nil
 }
 
-// scanTurns scans multiple turns from sql.Rows.
 func scanTurns(rows *sql.Rows) ([]Turn, error) {
 	var turns []Turn
 	for rows.Next() {
-		var t Turn
-		var closedAt sql.NullTime
-		var notes sql.NullString
-		if err := rows.Scan(
-			&t.ID, &t.TerminalID, &t.BranchID, &t.UserID, &t.UserName,
-			&t.OpenedAt, &closedAt, &t.InitialFund, &t.DeclaredCash, &t.DeclaredCard,
-			&t.SystemCash, &t.SystemCard, &t.Difference, &t.TotalSales, &t.TotalRefunds,
-			&t.SalesCount, &t.Status, &notes,
-		); err != nil {
+		t, err := scanTurn(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan turn: %w", err)
-		}
-		if closedAt.Valid {
-			t.ClosedAt = &closedAt.Time
-		}
-		if notes.Valid {
-			t.Notes = notes.String
 		}
 		turns = append(turns, t)
 	}
 	return turns, rows.Err()
 }
 
-// getActiveTurnInternal reads the currently open turn (internal, takes context).
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
 func (l *LocalDB) getActiveTurnInternal(ctx context.Context) (Turn, error) {
 	row := l.db.QueryRowContext(ctx,
-		`SELECT id, terminal_id, branch_id, user_id, user_name, opened_at, closed_at,
-		        initial_fund, declared_cash, declared_card, system_cash, system_card,
-		        difference, total_sales, total_refunds, sales_count, status, notes
-		 FROM turnos WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1`,
-	)
-	return turnFromRow(row)
+		`SELECT `+turnColumns+` FROM turnos WHERE status = 'open' ORDER BY opened_at DESC LIMIT 1`)
+	return scanTurn(row)
 }
 
-// getTurnByIDInternal reads a turn by ID (internal, works within optional transaction).
 func (l *LocalDB) getTurnByIDInternal(ctx context.Context, tx *sql.Tx, turnID int64) (Turn, error) {
+	query := `SELECT ` + turnColumns + ` FROM turnos WHERE id = ?`
 	var row *sql.Row
-	query := `SELECT id, terminal_id, branch_id, user_id, user_name, opened_at, closed_at,
-		          initial_fund, declared_cash, declared_card, system_cash, system_card,
-		          difference, total_sales, total_refunds, sales_count, status, notes
-		   FROM turnos WHERE id = ?`
 	if tx != nil {
 		row = tx.QueryRowContext(ctx, query, turnID)
 	} else {
 		row = l.db.QueryRowContext(ctx, query, turnID)
 	}
-	t, err := turnFromRow(row)
+	t, err := scanTurn(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return Turn{}, fmt.Errorf("turno no encontrado: %d", turnID)
@@ -115,50 +150,52 @@ func (l *LocalDB) getTurnByIDInternal(ctx context.Context, tx *sql.Tx, turnID in
 	return t, nil
 }
 
-// calculateTurnTotals computes system-calculated cash, card, sales and refunds
-// for a turn based on sales recorded during its time window.
+// calculateTurnTotals computes the expected drawer contents and sales totals.
+//
+// El efectivo esperado incluye el FONDO INICIAL: si el cajón abrió con 1.000
+// Bs y vendió 500 en efectivo, al cerrar debe haber 1.500, no 500. Comparar
+// contra las ventas solas marcaba faltantes falsos de todo el fondo.
 func (l *LocalDB) calculateTurnTotals(ctx context.Context, tx *sql.Tx, turn Turn) (
-	systemCash, systemCard, totalSales, totalRefunds float64, salesCount int, err error,
+	systemCash, systemCashUSD, systemCard, totalSales, totalRefunds float64, salesCount int, err error,
 ) {
-	// Format as SQLite DATETIME string for reliable comparison
 	openedAtStr := turn.OpenedAt.UTC().Format("2006-01-02 15:04:05")
 
-	// Total sales (non-cancelled) within the turn window
 	row := tx.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(total), 0), COALESCE(COUNT(*), 0)
 		 FROM sales
-		 WHERE terminal_id = ? AND timestamp >= ? AND status != 'cancelled'`,
-		turn.TerminalID, openedAtStr,
+		 WHERE terminal_id = ?
+		   AND (turn_id = ? OR (COALESCE(turn_id, 0) = 0 AND timestamp >= ?))
+		   AND status != 'cancelled'`,
+		turn.TerminalID, turn.ID, openedAtStr,
 	)
 	if err = row.Scan(&totalSales, &salesCount); err != nil {
-		err = fmt.Errorf("query total sales: %w", err)
-		return
+		return systemCash, 0, 0, 0, 0, 0, fmt.Errorf("query total sales: %w", err)
 	}
 
-	// Total refunds (cancelled sales within the turn window)
 	row = tx.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(total), 0)
 		 FROM sales
-		 WHERE terminal_id = ? AND timestamp >= ? AND status = 'cancelled'`,
-		turn.TerminalID, openedAtStr,
+		 WHERE terminal_id = ?
+		   AND (turn_id = ? OR (COALESCE(turn_id, 0) = 0 AND timestamp >= ?))
+		   AND status = 'cancelled'`,
+		turn.TerminalID, turn.ID, openedAtStr,
 	)
 	if err = row.Scan(&totalRefunds); err != nil {
-		err = fmt.Errorf("query refunds: %w", err)
-		return
+		return systemCash, 0, 0, 0, 0, 0, fmt.Errorf("query refunds: %w", err)
 	}
 
-	// Break down payments by method
 	rows, qErr := tx.QueryContext(ctx,
-		`SELECT sp.method, COALESCE(SUM(sp.amount), 0)
+		`SELECT LOWER(COALESCE(sp.method,'cash')), COALESCE(SUM(sp.amount), 0)
 		 FROM sale_payments sp
 		 JOIN sales s ON sp.sale_local_id = s.local_id
-		 WHERE s.terminal_id = ? AND s.timestamp >= ? AND s.status != 'cancelled'
-		 GROUP BY sp.method`,
-		turn.TerminalID, openedAtStr,
+		 WHERE s.terminal_id = ?
+		   AND (s.turn_id = ? OR (COALESCE(s.turn_id, 0) = 0 AND s.timestamp >= ?))
+		   AND s.status != 'cancelled'
+		 GROUP BY LOWER(COALESCE(sp.method,'cash'))`,
+		turn.TerminalID, turn.ID, openedAtStr,
 	)
 	if qErr != nil {
-		err = fmt.Errorf("query payments: %w", qErr)
-		return
+		return systemCash, 0, 0, 0, 0, 0, fmt.Errorf("query payments: %w", qErr)
 	}
 	defer rows.Close()
 
@@ -166,21 +203,36 @@ func (l *LocalDB) calculateTurnTotals(ctx context.Context, tx *sql.Tx, turn Turn
 		var method string
 		var amount float64
 		if err = rows.Scan(&method, &amount); err != nil {
-			err = fmt.Errorf("scan payment: %w", err)
-			return
+			return systemCash, 0, 0, 0, 0, 0, fmt.Errorf("scan payment: %w", err)
 		}
-		switch method {
-		case "cash", "efectivo":
-			systemCash += amount
-		case "card", "tarjeta":
+		switch normalizePaymentMethod(method) {
+		case "cash_usd":
+			systemCashUSD += amount
+		case "card":
 			systemCard += amount
-		default:
-			// Other methods (transfer, mobile payment, etc.) counted as cash by default
+		default: // cash, transfer, mobile, otros → efectivo VES
 			systemCash += amount
 		}
 	}
-	err = rows.Err()
+	if err = rows.Err(); err != nil {
+		return systemCash, 0, 0, 0, 0, 0, err
+	}
+
+	systemCash += turn.InitialFund
+	systemCashUSD += turn.InitialFundUSD
 	return
+}
+
+// normalizePaymentMethod reduce las variantes que usan las cajas.
+func normalizePaymentMethod(method string) string {
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "cash_usd", "efectivo_usd", "usd", "divisa", "cash-usd":
+		return "cash_usd"
+	case "card", "tarjeta", "debito", "credito", "tdd", "tcc":
+		return "card"
+	default:
+		return "cash"
+	}
 }
 
 // =============================================================================
@@ -188,38 +240,52 @@ func (l *LocalDB) calculateTurnTotals(ctx context.Context, tx *sql.Tx, turn Turn
 // =============================================================================
 
 // SetTerminalInfo stores the terminal ID and branch ID used when opening turns.
-// Call this after Open() so turn records carry the correct terminal/branch.
 func (l *LocalDB) SetTerminalInfo(terminalID string, branchID int) {
 	l.terminalID = terminalID
 	l.branchID = branchID
 }
 
-// OpenTurn opens a new cash register shift.
-// Returns an error if a turn is already open for this terminal.
+// OpenTurn opens a new cash register shift with only the VES float.
+// Kept for compatibility; the POS uses OpenTurnFull.
 func (l *LocalDB) OpenTurn(userID, userName string, initialFund float64) (int64, error) {
+	return l.OpenTurnFull(userID, userName, "", "", "nuevo", initialFund, 0)
+}
+
+// OpenTurnFull abre un turno con fondo en VES y USD y supervisor opcional.
+// Devuelve error si ya hay un turno abierto en esta caja.
+func (l *LocalDB) OpenTurnFull(userID, userName, supervisorID, supervisorName, purpose string, initialFundVES, initialFundUSD float64) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
 
-	// Guard: only one active turn per terminal
 	existing, err := l.getActiveTurnInternal(ctx)
 	if err == nil && existing.Status == "open" {
 		return 0, fmt.Errorf("ya hay un turno abierto (ID: %d, usuario: %s)", existing.ID, existing.UserName)
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return 0, fmt.Errorf("comprobando turno activo: %w", err)
 	}
 
 	terminalID, branchID, err := l.resolveTerminalInfo(ctx)
 	if err != nil {
 		return 0, err
 	}
+	if strings.TrimSpace(purpose) == "" {
+		purpose = "nuevo"
+	}
+	openedAt := time.Now().UTC()
+	localUUID := fmt.Sprintf("%s-%d", terminalID, openedAt.UnixNano())
 
 	res, err := l.db.ExecContext(ctx,
-		`INSERT INTO turnos (terminal_id, branch_id, user_id, user_name, initial_fund, status)
-		 VALUES (?, ?, ?, ?, ?, 'open')`,
-		terminalID, branchID, userID, userName, initialFund,
+		`INSERT INTO turnos
+			(local_uuid, terminal_id, branch_id, user_id, user_name, supervisor_id, supervisor_name,
+			 opened_at, initial_fund, initial_fund_usd, status, till_purpose, open_synced, close_synced)
+		 VALUES (?,?,?,?,?,?,?,?,?,?, 'open', ?, 0, 0)`,
+		localUUID, terminalID, branchID, userID, userName, supervisorID, supervisorName,
+		openedAt.Format("2006-01-02 15:04:05"), initialFundVES, initialFundUSD, purpose,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("open turn: %w", err)
 	}
-
 	return res.LastInsertId()
 }
 
@@ -240,64 +306,69 @@ func (l *LocalDB) resolveTerminalInfo(ctx context.Context) (string, int, error) 
 	return "", 0, nil
 }
 
-// CloseTurn closes a cash register shift.
-// It calculates system totals from actual sales, computes the difference
-// between declared and system amounts, and marks the turn as closed.
+// CloseTurn closes a shift with only VES declared. Kept for compatibility.
 func (l *LocalDB) CloseTurn(turnID int64, declaredCash, declaredCard float64, notes string) error {
+	_, err := l.CloseTurnFull(turnID, declaredCash, 0, declaredCard, "X", "", "", notes)
+	return err
+}
+
+// CloseTurnFull cierra un turno y devuelve el turno cerrado completo (lo que
+// necesita el payload de sincronización).
+func (l *LocalDB) CloseTurnFull(turnID int64, declaredVES, declaredUSD, declaredCard float64,
+	closureType, supervisorID, supervisorName, notes string) (Turn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
 
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
+		return Turn{}, fmt.Errorf("begin transaction: %w", err)
 	}
+	defer func() { _ = tx.Rollback() }()
 
 	turn, err := l.getTurnByIDInternal(ctx, tx, turnID)
 	if err != nil {
-		tx.Rollback()
-		return err
+		return Turn{}, err
 	}
 	if turn.Status != "open" {
-		tx.Rollback()
-		return fmt.Errorf("el turno %d ya está cerrado", turnID)
+		return Turn{}, fmt.Errorf("el turno %d ya está cerrado", turnID)
 	}
 
-	systemCash, systemCard, totalSales, totalRefunds, salesCount, err :=
+	systemCash, systemCashUSD, systemCard, totalSales, totalRefunds, salesCount, err :=
 		l.calculateTurnTotals(ctx, tx, turn)
 	if err != nil {
-		tx.Rollback()
-		return err
+		return Turn{}, err
 	}
 
-	difference := (declaredCash + declaredCard) - (systemCash + systemCard)
-	closedAt := time.Now()
+	difference := declaredVES - systemCash
+	differenceUSD := declaredUSD - systemCashUSD
+	if strings.TrimSpace(closureType) == "" {
+		closureType = "X"
+	}
+	closedAt := time.Now().UTC()
 
 	_, err = tx.ExecContext(ctx,
 		`UPDATE turnos SET
-			closed_at = ?,
-			declared_cash = ?,
-			declared_card = ?,
-			system_cash = ?,
-			system_card = ?,
-			difference = ?,
-			total_sales = ?,
-			total_refunds = ?,
-			sales_count = ?,
-			status = 'closed',
-			notes = ?
+			closed_at = ?, declared_cash = ?, declared_cash_usd = ?, declared_card = ?,
+			system_cash = ?, system_cash_usd = ?, system_card = ?,
+			difference = ?, difference_usd = ?,
+			total_sales = ?, total_refunds = ?, sales_count = ?,
+			status = 'closed', closure_type = ?, supervisor_id = ?, supervisor_name = ?, notes = ?,
+			next_attempt = NULL, last_sync_error = ''
 		 WHERE id = ?`,
-		closedAt, declaredCash, declaredCard, systemCash, systemCard,
-		difference, totalSales, totalRefunds, salesCount, notes, turnID,
+		closedAt.Format("2006-01-02 15:04:05"), declaredVES, declaredUSD, declaredCard,
+		systemCash, systemCashUSD, systemCard,
+		difference, differenceUSD,
+		totalSales, totalRefunds, salesCount,
+		closureType, supervisorID, supervisorName, notes, turnID,
 	)
 	if err != nil {
-		tx.Rollback()
-		return fmt.Errorf("close turn: %w", err)
+		return Turn{}, fmt.Errorf("close turn: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit close turn: %w", err)
+		return Turn{}, fmt.Errorf("commit close turn: %w", err)
 	}
-	return nil
+	return l.GetTurnByID(turnID)
 }
 
 // GetActiveTurn returns the currently open turn, or an error if none.
@@ -314,6 +385,12 @@ func (l *LocalDB) GetActiveTurn() (Turn, error) {
 	return turn, nil
 }
 
+// HasActiveTurn dice si hay turno abierto sin construir un error como flujo.
+func (l *LocalDB) HasActiveTurn() bool {
+	_, err := l.GetActiveTurn()
+	return err == nil
+}
+
 // GetTurnByID retrieves a specific turn by its ID.
 func (l *LocalDB) GetTurnByID(turnID int64) (Turn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
@@ -327,19 +404,91 @@ func (l *LocalDB) GetTurnsByDate(date string) ([]Turn, error) {
 	defer cancel()
 
 	rows, err := l.db.QueryContext(ctx,
-		`SELECT id, terminal_id, branch_id, user_id, user_name, opened_at, closed_at,
-		        initial_fund, declared_cash, declared_card, system_cash, system_card,
-		        difference, total_sales, total_refunds, sales_count, status, notes
-		 FROM turnos WHERE DATE(opened_at) = ?
-		 ORDER BY opened_at DESC`,
+		`SELECT `+turnColumns+` FROM turnos WHERE DATE(opened_at) = ? ORDER BY opened_at DESC`,
 		date,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get turns by date: %w", err)
 	}
 	defer rows.Close()
-
 	return scanTurns(rows)
+}
+
+// GetPendingTurns devuelve los turnos que aún deben subirse al ERP:
+// los que no han confirmado apertura, o los cerrados que no confirmaron cierre.
+// Respeta el backoff (next_attempt).
+func (l *LocalDB) GetPendingTurns() ([]Turn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	rows, err := l.db.QueryContext(ctx,
+		`SELECT `+turnColumns+` FROM turnos
+		 WHERE (COALESCE(open_synced,0) = 0 OR (status = 'closed' AND COALESCE(close_synced,0) = 0))
+		   AND (next_attempt IS NULL OR next_attempt <= ?)
+		 ORDER BY opened_at`,
+		now,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get pending turns: %w", err)
+	}
+	defer rows.Close()
+	return scanTurns(rows)
+}
+
+// CountPendingTurns cuenta los turnos pendientes (para la barra de estado).
+func (l *LocalDB) CountPendingTurns() int {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	var n int
+	_ = l.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM turnos
+		 WHERE COALESCE(open_synced,0) = 0 OR (status = 'closed' AND COALESCE(close_synced,0) = 0)`,
+	).Scan(&n)
+	return n
+}
+
+// MarkTurnOpenSynced confirma la apertura en el ERP.
+func (l *LocalDB) MarkTurnOpenSynced(turnID int64, remoteID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	_, err := l.db.ExecContext(ctx,
+		`UPDATE turnos SET open_synced = 1, remote_id = ?, next_attempt = NULL, last_sync_error = ''
+		 WHERE id = ?`, remoteID, turnID)
+	if err != nil {
+		return fmt.Errorf("mark turn open synced: %w", err)
+	}
+	return nil
+}
+
+// MarkTurnCloseSynced confirma el cierre en el ERP.
+func (l *LocalDB) MarkTurnCloseSynced(turnID int64, remoteID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	_, err := l.db.ExecContext(ctx,
+		`UPDATE turnos SET close_synced = 1, remote_id = ?, next_attempt = NULL, last_sync_error = ''
+		 WHERE id = ?`, remoteID, turnID)
+	if err != nil {
+		return fmt.Errorf("mark turn close synced: %w", err)
+	}
+	return nil
+}
+
+// MarkTurnRetry programa el siguiente intento de subida con backoff.
+func (l *LocalDB) MarkTurnRetry(turnID int64, attempts int, errMsg string, next time.Time) error {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	_, err := l.db.ExecContext(ctx,
+		`UPDATE turnos SET sync_attempts = ?, last_sync_error = ?, next_attempt = ? WHERE id = ?`,
+		attempts, errMsg, next.UTC().Format("2006-01-02 15:04:05"), turnID)
+	if err != nil {
+		return fmt.Errorf("mark turn retry: %w", err)
+	}
+	return nil
 }
 
 // AddTurnPayment records an additional payment entry for audit within a turn.
@@ -348,8 +497,7 @@ func (l *LocalDB) AddTurnPayment(turnID int64, method string, amount float64, re
 	defer cancel()
 
 	_, err := l.db.ExecContext(ctx,
-		`INSERT INTO turn_payments (turn_id, method, amount, reference)
-		 VALUES (?, ?, ?, ?)`,
+		`INSERT INTO turn_payments (turn_id, method, amount, reference) VALUES (?, ?, ?, ?)`,
 		turnID, method, amount, reference,
 	)
 	if err != nil {
@@ -358,7 +506,9 @@ func (l *LocalDB) AddTurnPayment(turnID int64, method string, amount float64, re
 	return nil
 }
 
-// GetTurnSales returns all sales recorded during a turn's time window.
+// GetTurnSales returns all sales recorded during a turn.
+// Prefiere el vínculo explícito turn_id; para ventas antiguas sin él, usa la
+// ventana temporal del turno.
 func (l *LocalDB) GetTurnSales(turnID int64) ([]Sale, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
@@ -368,20 +518,18 @@ func (l *LocalDB) GetTurnSales(turnID int64) ([]Sale, error) {
 		return nil, err
 	}
 
-	var endTime time.Time
+	endTime := time.Now()
 	if turn.ClosedAt != nil {
 		endTime = *turn.ClosedAt
-	} else {
-		endTime = time.Now()
 	}
 
 	rows, err := l.db.QueryContext(ctx,
 		`SELECT local_id, remote_id, terminal_id, timestamp, customer_rif, customer_name,
-		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method
+		        subtotal, tax, total, discount, status, fiscal_number, fiscal_serial, payment_method, turn_id
 		 FROM sales
-		 WHERE terminal_id = ? AND timestamp >= ? AND timestamp <= ?
+		 WHERE (turn_id = ?) OR (COALESCE(turn_id,0) = 0 AND terminal_id = ? AND timestamp >= ? AND timestamp <= ?)
 		 ORDER BY timestamp`,
-		turn.TerminalID,
+		turnID, turn.TerminalID,
 		turn.OpenedAt.UTC().Format("2006-01-02 15:04:05"),
 		endTime.UTC().Format("2006-01-02 15:04:05"),
 	)
@@ -389,12 +537,30 @@ func (l *LocalDB) GetTurnSales(turnID int64) ([]Sale, error) {
 		return nil, fmt.Errorf("get turn sales: %w", err)
 	}
 	defer rows.Close()
-
 	return scanSales(rows)
 }
 
+// ExpectedDrawer devuelve lo que debería haber en cajón/tarjeta del turno
+// (fondo inicial + ventas), sin cerrarlo. Lo usa la UI antes del arqueo.
+func (l *LocalDB) ExpectedDrawer(turnID int64) (ves, usd, card float64, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	defer cancel()
+
+	tx, err := l.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	turn, err := l.getTurnByIDInternal(ctx, tx, turnID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	ves, usd, card, _, _, _, err = l.calculateTurnTotals(ctx, tx, turn)
+	return ves, usd, card, err
+}
+
 // GetCurrentTurnID returns the ID of the currently open turn, or an error if none.
-// Helper for recording sales with turn context.
 func (l *LocalDB) GetCurrentTurnID() (int64, error) {
 	turn, err := l.GetActiveTurn()
 	if err != nil {
@@ -404,59 +570,35 @@ func (l *LocalDB) GetCurrentTurnID() (int64, error) {
 }
 
 // EnsureAutoOpenTurn opens a new turn if none is active. Call on POS startup.
-// Returns the active turn's ID (existing or newly opened).
 func (l *LocalDB) EnsureAutoOpenTurn(userID, userName string, initialFund float64) (int64, error) {
 	turn, err := l.GetActiveTurn()
 	if err != nil {
-		// No active turn — open one
 		return l.OpenTurn(userID, userName, initialFund)
 	}
 	return turn.ID, nil
 }
 
-// EnsureTurnosSchema creates the turnos and turn_payments tables if they don't exist.
-// Called from db.go's createSchema().
+// EnsureTurnosSchema creates/updates the turnos tables. Called from Open().
 func (l *LocalDB) EnsureTurnosSchema() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS turnos (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			terminal_id TEXT,
-			branch_id INTEGER DEFAULT 0,
-			user_id TEXT,
-			user_name TEXT,
-			opened_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			closed_at DATETIME,
-			initial_fund REAL DEFAULT 0,
-			declared_cash REAL DEFAULT 0,
-			declared_card REAL DEFAULT 0,
-			system_cash REAL DEFAULT 0,
-			system_card REAL DEFAULT 0,
-			difference REAL DEFAULT 0,
-			total_sales REAL DEFAULT 0,
-			total_refunds REAL DEFAULT 0,
-			sales_count INTEGER DEFAULT 0,
-			status TEXT DEFAULT 'open',
-			notes TEXT
-		)`,
-		`CREATE TABLE IF NOT EXISTS turn_payments (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			turn_id INTEGER NOT NULL,
-			method TEXT NOT NULL,
-			amount REAL NOT NULL DEFAULT 0,
-			reference TEXT,
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY(turn_id) REFERENCES turnos(id) ON DELETE CASCADE
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_turnos_status ON turnos(status)`,
-		`CREATE INDEX IF NOT EXISTS idx_turnos_terminal ON turnos(terminal_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_turnos_date ON turnos(opened_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_turn_payments_turn_id ON turn_payments(turn_id)`,
+	_, err := l.db.Exec(`CREATE TABLE IF NOT EXISTS turnos (id INTEGER PRIMARY KEY AUTOINCREMENT)`)
+	if err != nil {
+		return fmt.Errorf("turnos schema exec failed: %w", err)
 	}
-
-	for _, stmt := range stmts {
-		if _, err := l.db.Exec(stmt); err != nil {
-			return fmt.Errorf("turnos schema exec failed: %w", err)
-		}
-	}
-	return nil
+	return l.ensureColumns("turnos", map[string]string{
+		"local_uuid":        "TEXT",
+		"supervisor_id":     "TEXT",
+		"supervisor_name":   "TEXT",
+		"initial_fund_usd":  "REAL DEFAULT 0",
+		"declared_cash_usd": "REAL DEFAULT 0",
+		"system_cash_usd":   "REAL DEFAULT 0",
+		"difference_usd":    "REAL DEFAULT 0",
+		"closure_type":      "TEXT",
+		"till_purpose":      "TEXT",
+		"open_synced":       "INTEGER DEFAULT 0",
+		"close_synced":      "INTEGER DEFAULT 0",
+		"remote_id":         "TEXT",
+		"sync_attempts":     "INTEGER DEFAULT 0",
+		"last_sync_error":   "TEXT",
+		"next_attempt":      "DATETIME",
+	})
 }

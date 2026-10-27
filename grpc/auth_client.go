@@ -1,18 +1,41 @@
 package grpc2
 
+// auth_client.go — sesión del cajero contra ERPGo.
+//
+// Diferencias con la versión anterior:
+//   - user_id se decodifica como número o texto (el ERP lo manda como entero;
+//     el struct anterior usaba string y el login fallaba con
+//     "cannot unmarshal number into Go struct field").
+//   - Se envía X-POS-Tenant y el campo "tenant": sin él, el ERP busca el
+//     usuario en la base equivocada y responde 401/403.
+//   - /api/pos/auth/validate es POST, no GET.
+//   - Usa el mismo TLS configurado que el resto de la sincronización.
+
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 )
 
 // AuthClient maneja la autenticación del POS contra el central.
 type AuthClient struct {
+	mu         sync.RWMutex
 	serverURL  string
 	apiKey     string
+	tenant     string
 	terminalID string
+	timeout    time.Duration
+	httpClient *http.Client
+
 	token      string
 	expiresAt  time.Time
 	userID     string
@@ -23,158 +46,272 @@ type AuthClient struct {
 	branchName string
 }
 
-// NewAuthClient crea una nueva instancia del cliente de autenticación.
-func NewAuthClient(serverURL, apiKey, terminalID string) *AuthClient {
+// NewAuthClient crea el cliente de autenticación.
+func NewAuthClient(serverURL, apiKey, tenant, terminalID string) *AuthClient {
 	return &AuthClient{
-		serverURL:  serverURL,
+		serverURL:  strings.TrimRight(serverURL, "/"),
 		apiKey:     apiKey,
+		tenant:     tenant,
 		terminalID: terminalID,
+		timeout:    20 * time.Second,
+		httpClient: &http.Client{
+			Timeout: 20 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        5,
+				MaxIdleConnsPerHost: 2,
+				IdleConnTimeout:     90 * time.Second,
+				DialContext: (&net.Dialer{
+					Timeout:   10 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				TLSHandshakeTimeout: 10 * time.Second,
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			},
+		},
 	}
+}
+
+// SetTLSConfig reemplaza el transporte con el TLS de la estación (CA propia).
+func (a *AuthClient) SetTLSConfig(cfg *tls.Config) {
+	if cfg == nil {
+		return
+	}
+	tr := a.httpClient.Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = cfg
+	a.httpClient.Transport = tr
+}
+
+// SetTenant actualiza la empresa usada en las cabeceras.
+func (a *AuthClient) SetTenant(tenant string) {
+	a.mu.Lock()
+	a.tenant = tenant
+	a.mu.Unlock()
+}
+
+// do ejecuta una petición con las cabeceras de la estación.
+func (a *AuthClient) do(ctx context.Context, method, path string, payload interface{}, extraHeaders map[string]string) (*http.Response, error) {
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal: %w", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	// El timeout lo aplica http.Client (a.timeout). No se deriva un context
+	// con cancel porque la respuesta se devuelve al llamador y el cancel
+	// quedaría sin ejecutar hasta que venciera el temporizador.
+	req, err := http.NewRequestWithContext(ctx, method, apiURL(a.serverURL, path), body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if a.apiKey != "" {
+		req.Header.Set("X-API-Key", a.apiKey)
+	}
+	if a.terminalID != "" {
+		req.Header.Set("X-Terminal-ID", a.terminalID)
+	}
+	a.mu.RLock()
+	tenant := a.tenant
+	a.mu.RUnlock()
+	if tenant != "" {
+		req.Header.Set("X-POS-Tenant", tenant)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, ErrTimeout
+		}
+		return nil, err
+	}
+	return resp, nil
 }
 
 // Login autentica un usuario contra el central.
 func (a *AuthClient) Login(username, password string) error {
-	reqBody, _ := json.Marshal(map[string]string{
+	a.mu.RLock()
+	tenant := a.tenant
+	a.mu.RUnlock()
+
+	payload := map[string]string{
 		"username":    username,
 		"password":    password,
 		"api_key":     a.apiKey,
 		"terminal_id": a.terminalID,
-	})
+	}
+	if tenant != "" {
+		payload["tenant"] = tenant
+	}
 
-	resp, err := http.Post(
-		fmt.Sprintf("%s/api/pos/auth/login", a.serverURL),
-		"application/json",
-		bytes.NewBuffer(reqBody),
-	)
+	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/login", payload, nil)
 	if err != nil {
 		return fmt.Errorf("error conectando al servidor: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp.Body)
 
-	if resp.StatusCode == 401 {
-		return fmt.Errorf("credenciales inválidas")
-	}
-	if resp.StatusCode == 403 {
-		return fmt.Errorf("sin permisos para POS")
-	}
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("error del servidor (HTTP %d)", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return errors.New("credenciales inválidas")
+	case http.StatusForbidden:
+		return errors.New("sin permisos para el punto de venta")
+	case http.StatusTooManyRequests:
+		return errors.New("demasiados intentos; espere unos minutos")
+	default:
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("error del servidor (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var result struct {
-		Token      string `json:"token"`
-		ExpiresAt  string `json:"expires_at"`
-		UserID     string `json:"user_id"`
-		Username   string `json:"username"`
-		Fullname   string `json:"fullname"`
-		Level      string `json:"level"`
-		BranchID   int    `json:"branch_id"`
-		BranchName string `json:"branch_name"`
+		Token      string          `json:"token"`
+		ExpiresAt  string          `json:"expires_at"`
+		UserID     json.RawMessage `json:"user_id"`
+		Username   string          `json:"username"`
+		Fullname   string          `json:"fullname"`
+		FirstName  string          `json:"first_name"`
+		LastName   string          `json:"last_name"`
+		Level      string          `json:"level"`
+		BranchID   int             `json:"branch_id"`
+		BranchName string          `json:"branch_name"`
+		Tenant     string          `json:"tenant"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return fmt.Errorf("error decodificando respuesta: %w", err)
 	}
 
+	fullname := strings.TrimSpace(result.Fullname)
+	if fullname == "" {
+		fullname = strings.TrimSpace(result.FirstName + " " + result.LastName)
+	}
+	if fullname == "" {
+		fullname = result.Username
+	}
+
+	a.mu.Lock()
 	a.token = result.Token
-	a.userID = result.UserID
+	a.userID = decodeJSONNumber(result.UserID)
 	a.username = result.Username
-	a.fullname = result.Fullname
+	a.fullname = fullname
 	a.level = result.Level
 	a.branchID = result.BranchID
 	a.branchName = result.BranchName
-	a.expiresAt, _ = time.Parse(time.RFC3339, result.ExpiresAt)
+	if result.Tenant != "" {
+		a.tenant = result.Tenant
+	}
+	if t, err := time.Parse(time.RFC3339, result.ExpiresAt); err == nil {
+		a.expiresAt = t
+	} else {
+		a.expiresAt = time.Now().Add(12 * time.Hour)
+	}
+	a.mu.Unlock()
 
 	return nil
 }
 
 // Logout cierra la sesión en el central.
 func (a *AuthClient) Logout() error {
-	if a.token == "" {
+	a.mu.RLock()
+	token := a.token
+	a.mu.RUnlock()
+	if token == "" {
 		return nil
 	}
 
-	req, _ := http.NewRequest("POST",
-		fmt.Sprintf("%s/api/pos/auth/logout", a.serverURL), nil)
-	req.Header.Set("X-POS-Token", a.token)
-
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/logout", nil,
+		map[string]string{"X-POS-Token": token})
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	drainBody(resp.Body)
 
+	a.mu.Lock()
 	a.token = ""
+	a.mu.Unlock()
 	return nil
 }
 
 // ValidateToken valida el token actual contra el central.
 func (a *AuthClient) ValidateToken() error {
-	if a.token == "" {
-		return fmt.Errorf("no hay token")
+	a.mu.RLock()
+	token := a.token
+	a.mu.RUnlock()
+	if token == "" {
+		return errors.New("no hay token")
 	}
 
-	req, _ := http.NewRequest("GET",
-		fmt.Sprintf("%s/api/pos/auth/validate", a.serverURL), nil)
-	req.Header.Set("X-POS-Token", a.token)
-
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/validate", nil,
+		map[string]string{"X-POS-Token": token})
 	if err != nil {
 		return fmt.Errorf("error validando token: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("token inválido")
+	defer drainBody(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("token inválido o expirado")
 	}
-
 	return nil
 }
 
 // AutorizaSupervisor solicita autorización de supervisor para devoluciones.
-// El endpoint acepta barcode, username, password, auth_type y reason.
 func (a *AuthClient) AutorizaSupervisor(barcode, username, password, authType, reason string) (map[string]interface{}, error) {
-	reqBody, _ := json.Marshal(map[string]interface{}{
-		"barcode":    barcode,
-		"username":   username,
-		"password":   password,
-		"auth_type":  authType,
-		"reason":     reason,
-	})
+	payload := map[string]interface{}{
+		"barcode":   barcode,
+		"username":  username,
+		"password":  password,
+		"auth_type": authType,
+		"reason":    reason,
+	}
+	a.mu.RLock()
+	token := a.token
+	a.mu.RUnlock()
+	headers := map[string]string{}
+	if token != "" {
+		headers["X-POS-Token"] = token
+	}
 
-	resp, err := http.Post(
-		fmt.Sprintf("%s/api/pos/auth/supervisor", a.serverURL),
-		"application/json",
-		bytes.NewBuffer(reqBody),
-	)
+	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/supervisor", payload, headers)
 	if err != nil {
 		return nil, fmt.Errorf("error solicitando autorización: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainBody(resp.Body)
 
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("autorización denegada (HTTP %d)", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("autorización denegada (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
 	var result map[string]interface{}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("error decodificando respuesta: %w", err)
 	}
-
 	return result, nil
 }
 
 // GetToken retorna el token actual.
 func (a *AuthClient) GetToken() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.token
 }
 
-// IsAuthenticated retorna true si hay un token válido.
+// IsAuthenticated retorna true si hay un token vigente.
 func (a *AuthClient) IsAuthenticated() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.token != "" && time.Now().Before(a.expiresAt)
 }
 
 // GetUserInfo retorna la información del usuario autenticado.
 func (a *AuthClient) GetUserInfo() map[string]interface{} {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return map[string]interface{}{
 		"user_id":     a.userID,
 		"username":    a.username,
