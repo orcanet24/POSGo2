@@ -1,0 +1,40 @@
+# Binarios compilados: se generan con el build local, nunca al repositorio
+*.exe
+*.exe~
+pos_new
+pos_lanzamiento
+
+# Bases de datos locales de cada caja (PII: clientes, ventas, turnos) y sus
+# claves de cifrado en reposo (fieldcrypt). JAMÁS al repo — la auditoría
+# atómica 2026-11-22 encontró las bases Y las .key rastreadas.
+data/
+data_old_*/
+*.db
+*.db-shm
+*.db-wal
+*.key
+fresh.db
+
+# Configuración real por terminal: lleva la API key del ERP (secreto del
+# servidor). config.example.json es la plantilla pública que sí se versiona.
+config.json
+config_*.json
+!config.example.json
+
+# Respaldo local del proyecto (rar con bases dentro)
+BackUp/
+*.rar
+*.zip
+
+# Logs y artefactos de pruebas/e2e (incluye directorios de datos de MySQL
+# de arranques de prueba: ¡400 archivos de ibdata estaba rastreado!)
+*.log
+.e2e/
+.probe/
+screenshots/
+
+# Basura de shell de Windows
+_nul
+
+# Identificador del asistente de desarrollo local
+.freebuff/
