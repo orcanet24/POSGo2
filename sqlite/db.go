@@ -8,30 +8,34 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// dbKey es la clave de encriptación embebida en el binario.
-// NUNCA hardcoded en texto claro; se inyecta en tiempo de compilación.
-const dbKey = "ERPGO_POS_SQLITE_KEY_2026_SECURE"
-
-// LocalDB wraps sql.DB for local SQLite operations with encryption.
+// LocalDB wraps sql.DB for local SQLite operations with field-level encryption.
 type LocalDB struct {
 	db         *sql.DB
 	terminalID string
 	branchID   int
-	// enc cifra los campos sensibles (PII y referencias de pago). Nitl
-	// nil si Open falló antes de cargar la clave (no debería).
+	// enc cifra los campos sensibles (PII y referencias de pago). nil solo si
+	// Open falló antes de cargar la clave (no debería: Open retorna error).
 	enc *fieldCipher
 }
 
-// Open opens an encrypted SQLite database at the given path.
+// Open abre la base local y CONECTA lo que antes estaba declarado sin más.
+//
+// Cambios frente a la versión auditada:
+//   - se elimina el "_key=" hardcodeado: modernc.org/sqlite lo ignoraba, así
+//     que el "cifrado de la base" era ficticio. La protección real es el
+//     cifrado por campo (fieldcrypt.go) con clave DPAPI por estación.
+//   - Open ahora SI invoca migrateFieldEncryption (F-E): sin esta llamada la
+//     migración existía pero no la ejecutaba nadie y los datos sensibles se
+//     guardaban en claro.
 func Open(path string) (*LocalDB, error) {
-	connStr := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=ON&_key=%s", path, dbKey)
+	connStr := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=ON", path)
 	db, err := sql.Open("sqlite", connStr)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	// Set connection pool settings for concurrent access
-	db.SetMaxOpenConns(1) // SQLite supports one writer at a time
+	// SQLite admite un solo escritor: un conector evita "database is locked".
+	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(time.Hour)
 
@@ -47,8 +51,12 @@ func Open(path string) (*LocalDB, error) {
 	}
 
 	// Cifrador de campos: clave por estación, sellada con DPAPI en "<db>.key".
-	// Un error aquí es fatal: opera la caja SIN proteger PII no está permitido.
-	key, err := loadOrCreateFieldKey(path + ".key")
+	// Convención elegida: la clave vive junto a la base y se llama como ella
+	// (pos_terminal.db -> pos_terminal.db.key). Ver el comentario de
+	// TestKeyFileCreatedAndReused: la prueba esperaba "pos_test.key", que no
+	// era el nombre real; se unifica con el código.
+	keyPath := path + ".key"
+	key, err := loadOrCreateFieldKey(keyPath)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("clave de campos: %w", err)
@@ -57,6 +65,14 @@ func Open(path string) (*LocalDB, error) {
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("cifrador de campos: %w", err)
+	}
+
+	// MIGRACIÓN DE CIFRADO (F-E): cifra lo heredado en claro. El fallo es
+	// fatal a propósito: una caja que vende con la PII del cliente en claro y
+	// no lo dice es peor que una caja que no arranca y avisa.
+	if err := local.migrateFieldEncryption(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migración de cifrado de campos: %w", err)
 	}
 
 	return local, nil
@@ -77,7 +93,7 @@ func (l *LocalDB) createSchema() error {
 			last_sync DATETIME
 		)`,
 
-		// Customers table
+		// Customers table: address/phone/email viajan cifrados (fieldcrypt).
 		`CREATE TABLE IF NOT EXISTS customers (
 			rif TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -88,21 +104,40 @@ func (l *LocalDB) createSchema() error {
 			last_sync DATETIME
 		)`,
 
-		// Sales table
+		// Sales table.
+		//
+		// sale_uuid (F-14): correlativo estable estilo ULID que viaja al ERP
+		// como sale_local_id. El autoincrement local NO sirve de identidad:
+		// al restaurar/copiar una base vuelve a empezar y el ERP deduplica
+		// por (terminal_id, sale_local_id), marcando "already_exists" ventas
+		// que jamás facturan.
+		// currency/exchange_rate/rate_source/igtf_amount (F-12): la caja conoce
+		// la tasa y el IGTF con los que COBRO; el ERP ya no los inventa.
+		// timestamp en ISO con offset local + timezone (F-G).
+		// reprint_count/reprint_at (F-10): rastro de cada reimpresión.
 		`CREATE TABLE IF NOT EXISTS sales (
 			local_id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sale_uuid TEXT,
 			remote_id INTEGER,
 			terminal_id TEXT,
 			timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+			timezone TEXT,
+			sale_date TEXT,
 			customer_rif TEXT,
 			customer_name TEXT,
 			subtotal REAL NOT NULL DEFAULT 0,
 			tax REAL NOT NULL DEFAULT 0,
 			total REAL NOT NULL DEFAULT 0,
 			discount REAL DEFAULT 0,
+			currency TEXT DEFAULT 'VES',
+			exchange_rate REAL DEFAULT 1,
+			rate_source TEXT DEFAULT '',
+			igtf_amount REAL DEFAULT 0,
 			status TEXT DEFAULT 'pending',
 			fiscal_number TEXT,
 			fiscal_serial TEXT,
+			reprint_count INTEGER DEFAULT 0,
+			reprint_at DATETIME,
 			payment_method TEXT,
 			sync_attempts INTEGER DEFAULT 0,
 			last_sync_error TEXT,
@@ -122,12 +157,21 @@ func (l *LocalDB) createSchema() error {
 			FOREIGN KEY(sale_local_id) REFERENCES sales(local_id) ON DELETE CASCADE
 		)`,
 
-		// Sale payments table
+		// Sale payments table.
+		//
+		// amount = importe APLICADO a la factura; delivered_amount lo
+		// entregado; change_amount el vuelto (F-13). El arqueo debe sumar
+		// applied: antes se sumaba lo entregado y toda venta con vuelto
+		// inflaba el efectivo esperado del cajón.
 		`CREATE TABLE IF NOT EXISTS sale_payments (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			sale_local_id INTEGER NOT NULL,
 			method TEXT NOT NULL,
 			amount REAL NOT NULL DEFAULT 0,
+			delivered_amount REAL DEFAULT 0,
+			change_amount REAL DEFAULT 0,
+			currency TEXT DEFAULT 'VES',
+			exchange_rate REAL DEFAULT 1,
 			reference TEXT,
 			FOREIGN KEY(sale_local_id) REFERENCES sales(local_id) ON DELETE CASCADE
 		)`,
@@ -164,6 +208,10 @@ func (l *LocalDB) createSchema() error {
 
 		// =============================================
 		// Perfiles POS (replicados desde ERP)
+		//
+		// password_hash guarda un derivado PBKDF2 de la contraseña que el
+		// usuario demostró al entrar EN LÍNEA. Se cachea para poder abrir
+		// sesión offline (F-11).
 		// =============================================
 		`CREATE TABLE IF NOT EXISTS pos_profiles (
 			user_id TEXT PRIMARY KEY,
@@ -173,6 +221,7 @@ func (l *LocalDB) createSchema() error {
 			level TEXT CHECK(level IN ('cajero','supervisor','admin','master')) DEFAULT 'cajero',
 			barcode TEXT,
 			is_active INTEGER DEFAULT 1,
+			cached_at DATETIME,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
 
@@ -222,6 +271,11 @@ func (l *LocalDB) createSchema() error {
 		`CREATE INDEX IF NOT EXISTS idx_sales_remote_id ON sales(remote_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sales_fiscal ON sales(fiscal_number, fiscal_serial)`,
 
+		// Los índices que dependen de columnas NUEVAS (sale_uuid, local_uuid de
+		// turnos, username único de perfiles) se crean DESPUÉS de la migración
+		// de columnas, más abajo. En una caja antigua esas columnas todavía no
+		// existen en este punto y crear el índice aquí abortaba todo Open():
+		// la caja quedaba inservible al actualizar el binario.
 		// Sale items indexes
 		`CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_local_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_sale_items_product ON sale_items(product_code)`,
@@ -272,6 +326,7 @@ func (l *LocalDB) createSchema() error {
 			system_card REAL DEFAULT 0,
 			difference REAL DEFAULT 0,
 			difference_usd REAL DEFAULT 0,
+			difference_card REAL DEFAULT 0,
 			total_sales REAL DEFAULT 0,
 			total_refunds REAL DEFAULT 0,
 			sales_count INTEGER DEFAULT 0,
@@ -309,15 +364,18 @@ func (l *LocalDB) createSchema() error {
 
 	// Columnas añadidas después de que algunas cajas ya tenían su SQLite.
 	// CREATE TABLE IF NOT EXISTS no las agrega a una tabla existente, así que
-	// se migra explícitamente. Es idempotente.
+	// se migra explícitamente con PRAGMA table_info. Es idempotente.
 	if err := l.ensureColumns("turnos", map[string]string{
 		"local_uuid":        "TEXT",
 		"supervisor_id":     "TEXT",
 		"supervisor_name":   "TEXT",
 		"initial_fund_usd":  "REAL DEFAULT 0",
 		"declared_cash_usd": "REAL DEFAULT 0",
+		"declared_card":     "REAL DEFAULT 0",
 		"system_cash_usd":   "REAL DEFAULT 0",
+		"system_card":       "REAL DEFAULT 0",
 		"difference_usd":    "REAL DEFAULT 0",
+		"difference_card":   "REAL DEFAULT 0",
 		"closure_type":      "TEXT",
 		"till_purpose":      "TEXT",
 		"open_synced":       "INTEGER DEFAULT 0",
@@ -330,11 +388,71 @@ func (l *LocalDB) createSchema() error {
 		return err
 	}
 
+	// F-12/F-13/F-14/F-G: las columnas nuevas de la venta.
 	if err := l.ensureColumns("sales", map[string]string{
-		"turn_id":      "INTEGER",
-		"next_attempt": "DATETIME",
+		"turn_id":       "INTEGER",
+		"next_attempt":  "DATETIME",
+		"sale_uuid":     "TEXT",
+		"timezone":      "TEXT",
+		"sale_date":     "TEXT",
+		"currency":      "TEXT DEFAULT 'VES'",
+		"exchange_rate": "REAL DEFAULT 1",
+		"rate_source":   "TEXT DEFAULT ''",
+		"igtf_amount":   "REAL DEFAULT 0",
+		"reprint_count": "INTEGER DEFAULT 0",
+		"reprint_at":    "DATETIME",
 	}); err != nil {
 		return err
+	}
+
+	if err := l.ensureColumns("sale_payments", map[string]string{
+		"delivered_amount": "REAL DEFAULT 0",
+		"change_amount":    "REAL DEFAULT 0",
+		"currency":         "TEXT DEFAULT 'VES'",
+		"exchange_rate":    "REAL DEFAULT 1",
+	}); err != nil {
+		return err
+	}
+
+	if err := l.ensureColumns("pos_profiles", map[string]string{
+		"cached_at": "DATETIME",
+	}); err != nil {
+		return err
+	}
+
+	// Índices sobre las columnas que acaban de nacer en las cajas antiguas.
+	// Vienen DESPUÉS de ensureColumns a propósito: en una instalación nueva
+	// las crea el CREATE TABLE + aquí; en una antigua, si se intentaran antes,
+	// PRAGMA/CREATE abortaría el Open y la caja no arrancaría tras actualizar.
+	//
+	// Son índices Parciales UNIQUE (WHERE ... != ''): en una caja restaurada
+	// puede haber varias filas antiguas SIN identificador, y SQLite admite
+	// muchos NULL en un índice único pero no muchos ''. Se filtra el vacío.
+	postIndexes := []string{
+		// F-14: la identidad idempotente de la venta no admite duplicados.
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_sale_uuid
+			ON sales(sale_uuid) WHERE COALESCE(sale_uuid,'') != ''`,
+		// F-14: misma regla para el turno, que ya traía local_uuid.
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_turnos_local_uuid
+			ON turnos(local_uuid) WHERE COALESCE(local_uuid,'') != ''`,
+		// F-11: un usuario cacheado es una fila por perfil; si hubo duplicados
+		// heredados, el índice único abortaría el Open, así que aquí va único
+		// sobre user_id (que ya es PK) y simple sobre username.
+		`CREATE INDEX IF NOT EXISTS idx_profiles_username ON pos_profiles(username)`,
+		// F-G: los reportes agrupan por la fecha LOCAL escrita al cobrar.
+		//
+		// POR QUÉ UNA COLUMNA Y NO UN ÍNDICE SOBRE strftime(...): SQLite
+		// rechaza índices funcionales con expresiones no deterministas
+		// ("non-deterministic use of strftime() in an index"), y
+		// 'localtime' depende del fuso del sistema. sale_date guarda el día
+		// local tal como lo vio el cajero; el índice es determinista y la
+		// comparación del reporte es exacta.
+		`CREATE INDEX IF NOT EXISTS idx_sales_sale_date ON sales(sale_date)`,
+	}
+	for _, stmt := range postIndexes {
+		if _, err := l.db.Exec(stmt); err != nil {
+			return fmt.Errorf("index post-migración: %w", err)
+		}
 	}
 
 	return nil
@@ -365,11 +483,23 @@ func (l *LocalDB) ensureColumns(table string, columns map[string]string) error {
 	}
 	rows.Close()
 
-	for name, decl := range columns {
+	// Orden estable para que un fallo sea siempre reprochable a la misma
+	// columna (los map de Go iteran en orden aleatorio).
+	names := make([]string, 0, len(columns))
+	for name := range columns {
+		names = append(names, name)
+	}
+	for i := 1; i < len(names); i++ {
+		for j := i; j > 0 && names[j-1] > names[j]; j-- {
+			names[j-1], names[j] = names[j], names[j-1]
+		}
+	}
+
+	for _, name := range names {
 		if existing[name] {
 			continue
 		}
-		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, name, decl)
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, name, columns[name])
 		if _, err := l.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrando %s.%s: %w", table, name, err)
 		}

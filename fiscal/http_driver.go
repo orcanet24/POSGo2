@@ -126,6 +126,37 @@ func (d *HTTPDriver) CloseInvoice() (string, error) {
 	return "", nil
 }
 
+// PrintCopy imprime una COPIA de reimpresión como documento NO fiscal.
+//
+// POR QUÉ: reimprimir no puede emitir un documento fiscal nuevo (duplicaría
+// la numeración ante el SENIAT); se imprime una copia rotulada, con el mismo
+// espíritu que la vía serial.
+func (d *HTTPDriver) PrintCopy(lines []string) error {
+	if len(lines) == 0 {
+		return fmt.Errorf("sin líneas que imprimir")
+	}
+	if d.brand == "tfhka" {
+		if err := d.sendRawCommand("80$"); err != nil {
+			return err
+		}
+		for _, line := range lines {
+			if err := d.sendRawCommand("80!" + line); err != nil {
+				return err
+			}
+		}
+		return d.sendRawCommand("81")
+	}
+	if err := d.sendRawCommand("@OpenNonFiscalDoc"); err != nil {
+		return err
+	}
+	for _, line := range lines {
+		if err := d.sendRawCommand(fmt.Sprintf("@PrintNonFiscalText|%s|normal", line)); err != nil {
+			return err
+		}
+	}
+	return d.sendRawCommand("@CloseNonFiscalDoc")
+}
+
 // PrintXReport imprime un reporte X.
 func (d *HTTPDriver) PrintXReport() (string, error) {
 	if d.brand == "tfhka" {

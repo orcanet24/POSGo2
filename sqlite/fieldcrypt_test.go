@@ -274,10 +274,19 @@ func TestWriteEncryptsAndPersistsAcrossReopen(t *testing.T) {
 	}
 }
 
+// TestKeyFileCreatedAndReused fija la CONVENCIÓN del archivo de clave.
+//
+// La prueba esperaba "pos_test.key" mientras Open() creaba "<db>.key"
+// (pos_test.db.key): dos nombres y, por tanto, dos claves posibles en la
+// misma estación. Se decide UNA convención, la que el código ya usaba y la
+// que está documentada en fieldcrypt.go: la clave vive junto a la base y se
+// llama como ella + ".key". Ventajas: una copia de la base arrastra su propia
+// clave (y sigue sin descifrar fuera de la estación, porque está sellada con
+// DPAPI), y no se pueden mezclar claves de distintas bases del mismo directorio.
 func TestKeyFileCreatedAndReused(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "pos_test.db")
-	keyPath := filepath.Join(dir, "pos_test.key")
+	keyPath := dbPath + ".key"
 
 	db, err := Open(dbPath)
 	if err != nil {
@@ -286,7 +295,7 @@ func TestKeyFileCreatedAndReused(t *testing.T) {
 	db.Close()
 
 	if _, err := os.Stat(keyPath); err != nil {
-		t.Fatalf("el archivo de clave no se creó: %v", err)
+		t.Fatalf("el archivo de clave no se creó en la convención <db>.key: %v", err)
 	}
 	first, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -306,6 +315,12 @@ func TestKeyFileCreatedAndReused(t *testing.T) {
 	}
 	if string(first) != string(second) {
 		t.Error("la clave se regeneró al reabrir; los datos previos serían ilegibles")
+	}
+
+	// Y el nombre antiguo NO debe existir: dos claves conviviendo es
+	// precisamente el defecto que se corrigió.
+	if _, err := os.Stat(filepath.Join(dir, "pos_test.key")); err == nil {
+		t.Error("se creó además un 'pos_test.key': la convención debe ser una sola")
 	}
 }
 

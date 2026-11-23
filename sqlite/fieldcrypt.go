@@ -168,12 +168,24 @@ var encryptedColumns = []struct{ table, column string }{
 // migrateFieldEncryption cifra los valores heredados en claro de las columnas
 // listadas. Idempotente: solo toca valores sin prefijo "enc:v1:", así que se
 // puede ejecutar en cada arranque sin costo más allá de una consulta por
-// columna. Best-effort: un fallo se reporta pero no impide operar la caja
-// (los valores en claro siguen siendo legibles hasta el próximo intento).
+// columna.
+//
+// QUÉ PASA SI FALLA: Open() trata el error como fatal. Antes este comentario
+// decía "best-effort: se reporta pero no impide operar la caja", y esa era
+// justo la forma en que el cifrado llevaba declarado sin estar conectado:
+// nadie llamaba a la función y nadie se enteraba. Preferimos una caja que no
+// arranca y lo dice, a una que vende con la PII del cliente en claro en el
+// disco sin avisar nunca.
 //
 // Si se cifró algo, al final se purga el archivo: sin VACUUM + checkpoint,
 // las páginas viejas (con la PII en claro) siguen recuperables forensemente
-// en el .db y el -wal hasta que la reescriura las sobrescribe.
+// en el .db y el -wal hasta que la reescritura las sobrescribe.
+//
+// QUÉ SE DEJA EN CLARO A PROPÓSITO: pos_profiles.password_hash. Es una
+// derivación PBKDF2 irreversible (no es la contraseña) y cifrarla obligaría a
+// descifrar dentro del SQL para poder compararla, rompiendo la validación
+// offline. Los totales y el catálogo también quedan en claro: la operación sin
+// red y la reimpresión necesitan leerlos sin clave.
 func (l *LocalDB) migrateFieldEncryption() error {
 	purged := false
 	for _, col := range encryptedColumns {

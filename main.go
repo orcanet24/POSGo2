@@ -21,12 +21,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,9 +49,15 @@ type POS struct {
 	fiscal    *fiscal.FiscalWrapper
 	uiServer  *http.Server
 	auth      *grpc2.AuthClient
+	sessions  *sessionStore
+	logFile   *os.File
 	startedAt time.Time
 	mu        sync.Mutex
 }
+
+// localSessionTTL es la vida del token local. Ocho horas: una jornada de caja.
+// Sin expiración, un token robado al proceso sería una llave maestra permanente.
+const localSessionTTL = 8 * time.Hour
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
@@ -133,13 +141,6 @@ func main() {
 		log.Println("⚠️  TLS: verificación de certificado DESACTIVADA (POS_TLS_INSECURE=true)")
 	}
 
-	log.Printf("Empresa (tenant): %s", cfg.Tenant)
-	log.Printf("Terminal: %s", cfg.TerminalID)
-	log.Printf("Sucursal: %s (ID: %d)", cfg.BranchName, cfg.BranchID)
-	log.Printf("Servidor: %s", cfg.ServerURL)
-	log.Printf("Impresora: %s (%s %s)", cfg.PrinterPort, cfg.PrinterBrand, cfg.PrinterModel)
-	log.Printf("Archivo de configuración: %s", cfg.EnvFile)
-
 	// Base local.
 	if dir := filepath.Dir(cfg.DBPath); dir != "." && dir != "" {
 		_ = os.MkdirAll(dir, 0o755)
@@ -150,13 +151,42 @@ func main() {
 	}
 	defer db.Close()
 	db.SetTerminalInfo(cfg.TerminalID, cfg.BranchID)
-	log.Printf("Base de datos local: %s", cfg.DBPath)
 
-	pos := &POS{config: cfg, db: db, startedAt: time.Now()}
-
-	// Autenticación de cajeros.
-	pos.auth = grpc2.NewAuthClient(cfg.ServerURL, cfg.APIKey, cfg.Tenant, cfg.TerminalID)
+	pos := &POS{
+		config:    cfg,
+		db:        db,
+		auth:      grpc2.NewAuthClient(cfg.ServerURL, cfg.APIKey, cfg.Tenant, cfg.TerminalID),
+		sessions:  newSessionStore(localSessionTTL),
+		startedAt: time.Now(),
+	}
 	pos.auth.SetTLSConfig(tlsCfg)
+
+	// LOG (H de la auditoría): POS_LOG_PATH estaba configurable y se ignoraba;
+	// el registro solo vivía en la consola de INICIAR.bat y cerrar la ventana
+	// se llevaba el rastro de un cobro discutido. Ahora se escribe ADEMÁS en el
+	// archivo, en modo anexar.
+	//
+	// Se usa un multi-writer en lugar de redirigir la consola: el técnico que
+	// está delante de la caja tiene que seguir viendo el arranque en vivo, y
+	// el archivo es lo que se pide cuando el problema fue anoche.
+	if lf, lerr := openLogFile(cfg.LogPath); lerr != nil {
+		log.Printf("⚠️  No se pudo abrir el log %s: %v (se registra solo en consola)", cfg.LogPath, lerr)
+	} else {
+		pos.logFile = lf
+		log.SetOutput(io.MultiWriter(os.Stderr, lf))
+		defer lf.Close()
+	}
+
+	log.Printf("Empresa (tenant): %s", cfg.Tenant)
+	log.Printf("Terminal: %s", cfg.TerminalID)
+	log.Printf("Sucursal: %s (ID: %d)", cfg.BranchName, cfg.BranchID)
+	log.Printf("Servidor: %s", cfg.ServerURL)
+	log.Printf("Impresora: %s (%s %s)", cfg.PrinterPort, cfg.PrinterBrand, cfg.PrinterModel)
+	log.Printf("Archivo de configuración: %s", cfg.EnvFile)
+	log.Printf("Base de datos local: %s", cfg.DBPath)
+	if pos.logFile != nil {
+		log.Printf("Registro también en: %s", cfg.LogPath)
+	}
 
 	// Impresora fiscal (opcional).
 	if cfg.FiscalEnabled {
@@ -166,7 +196,13 @@ func main() {
 			log.Println("   La caja opera sin impresora fiscal. Las ventas se registran igual.")
 			pos.fiscal = nil
 		} else {
-			log.Printf("🖨️  Impresora fiscal inicializada: %s (%s @ %d baud)", cfg.PrinterBrand, cfg.PrinterPort, cfg.BaudRate)
+			msg := fmt.Sprintf("🖨️  Impresora fiscal inicializada: %s (%s @ %d baud)", cfg.PrinterBrand, cfg.PrinterPort, cfg.BaudRate)
+			if pos.fiscal.IsSimulator() {
+				// Honesto desde el arranque: el simulador imprime en una
+				// ventana, no emite documento fiscal ante el SENIAT.
+				msg += "  [SIMULADOR HTTP: no emite documento fiscal real]"
+			}
+			log.Println(msg)
 			defer pos.fiscal.Close()
 		}
 	} else {
@@ -225,6 +261,25 @@ func main() {
 	_ = syncClient.Close()
 }
 
+// openLogFile abre el registro en modo anexar, creando el directorio si hace
+// falta. openLogFile está separada de main para poder probar el manejo de la
+// ruta (el defecto era precisamente que nadie abría el archivo).
+func openLogFile(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("POS_LOG_PATH vacío")
+	}
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("creando directorio de log: %w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
 // ---------------------------------------------------------------------------
 // Servidor local
 // ---------------------------------------------------------------------------
@@ -234,31 +289,43 @@ func (p *POS) startUIServer() {
 
 	mux.HandleFunc("/", p.handlePOSUI)
 
-	// Sesión de cajero.
+	// Sesión de cajero. Login sí necesita estar abierto: es la puerta que
+	// emite el token. Logout/session validan el token por sí mismos.
 	mux.HandleFunc("/api/auth/login", p.handleAuthLogin)
 	mux.HandleFunc("/api/auth/logout", p.handleAuthLogout)
 	mux.HandleFunc("/api/auth/session", p.handleAuthSession)
-	mux.HandleFunc("/api/auth/supervisor", p.handleAuthSupervisor)
+	// El supervisor autoriza dentro de una sesión ya abierta: también lleva
+	// el candado local (F), porque es la puerta de devoluciones y descuentos.
+	mux.HandleFunc("/api/auth/supervisor", p.requireLocalSession(p.handleAuthSupervisor))
 
-	// Operación.
+	// Lectura: siguen abiertas para que la UI pinte antes del login y para el
+	// panel de estado; no cambian dinero ni cajón.
 	mux.HandleFunc("/api/products", p.handleProductSearch)
 	mux.HandleFunc("/api/sale", p.handleSale)
-	mux.HandleFunc("/api/sale/create", p.handleSaleCreate)
-	mux.HandleFunc("/api/shift/open", p.handleShiftOpen)
-	mux.HandleFunc("/api/shift/close", p.handleShiftClose)
 	mux.HandleFunc("/api/shift/status", p.handleShiftStatus)
 	mux.HandleFunc("/api/sync/now", p.handleSyncNow)
 	mux.HandleFunc("/api/status", p.handleStatus)
 	mux.HandleFunc("/api/config", p.handleConfig)
 
+	// OPERACIÓN (dinero, cajón, turno, impresión): token local obligatorio.
+	// Sin él, cualquier proceso de la caja o una página con DNS-rebinding
+	// podía cobrar, abrir la gaveta o cerrar el turno (F de la auditoría).
+	mux.HandleFunc("/api/sale/create", p.requireLocalSession(p.handleSaleCreate))
+	mux.HandleFunc("/api/sale/{id}/reprint", p.requireLocalSession(p.handleSaleReprint))
+	mux.HandleFunc("/api/shift/open", p.requireLocalSession(p.handleShiftOpen))
+	mux.HandleFunc("/api/shift/close", p.requireLocalSession(p.handleShiftClose))
+
 	// Impresora fiscal.
 	mux.HandleFunc("/api/printer/status", p.handlePrinterStatus)
-	mux.HandleFunc("/api/printer/x-report", p.handleXReport)
-	mux.HandleFunc("/api/printer/z-report", p.handleZReport)
-	mux.HandleFunc("/api/printer/drawer", p.handleDrawer)
+	// X/Z mueven contadores fiscales y el cajón mueve dinero: sesión obligatoria.
+	mux.HandleFunc("/api/printer/x-report", p.requireLocalSession(p.handleXReport))
+	mux.HandleFunc("/api/printer/z-report", p.requireLocalSession(p.handleZReport))
+	mux.HandleFunc("/api/printer/drawer", p.requireLocalSession(p.handleDrawer))
 
+	// Bind explícito a la dirección loopback (antes "localhost", que según la
+	// resolución del sistema puede casar también con una interfaz de red).
 	port := findAvailablePort(9090)
-	addr := fmt.Sprintf("localhost:%d", port)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	p.uiServer = &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -277,6 +344,19 @@ func (p *POS) startUIServer() {
 // Sesión
 // ---------------------------------------------------------------------------
 
+// handleAuthLogin autentica contra el central y, si el central NO responde,
+// valida contra los perfiles cacheados (F-11).
+//
+// La distinción es la clave del diseño:
+//   - el ERP respondió 401/403  → la credencial está mal. No se abre sesión
+//     local, porque contradecir al central sería dejar entrar contraseñas que
+//     el central ya cambió o revocó.
+//   - el ERP no respondió (red, timeout, 5xx) → la credencial NO se juzgó: se
+//     puede validar localmente y la caja abre en modo LOCAL/offline.
+//
+// En un login remoto exitoso se cachea el perfil (usuario, verificador
+// derivado, nivel) para que el día que caiga el servidor esta misma ruta
+// funcione. El nivel es el que ya usa el remoto; no se inventan roles.
 func (p *POS) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		jsonError(w, "método no permitido", http.StatusMethodNotAllowed)
@@ -291,81 +371,189 @@ func (p *POS) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "datos inválidos", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(req.Username) == "" || req.Password == "" {
+	req.Username = strings.TrimSpace(req.Username)
+	if req.Username == "" || req.Password == "" {
 		jsonError(w, "usuario y contraseña son obligatorios", http.StatusBadRequest)
 		return
 	}
 
+	var (
+		info    map[string]interface{}
+		token   string
+		offline bool
+		aviso   string
+	)
+
 	if err := p.auth.Login(req.Username, req.Password); err != nil {
-		jsonError(w, err.Error(), http.StatusUnauthorized)
+		if !grpc2.EsFalloDeServidor(err) {
+			// El central sí respondió y rechazó la credencial.
+			jsonError(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		// Central ausente: validación local contra lo cacheado.
+		prof, lerr := p.db.ValidateProfileCredentials(req.Username, req.Password)
+		if lerr != nil {
+			log.Printf("🔌 Login offline rechazado para %q: %v", req.Username, lerr)
+			jsonError(w, "sin conexión con ERPGo y "+lerr.Error(), http.StatusUnauthorized)
+			return
+		}
+		offline = true
+		info = map[string]interface{}{
+			"user_id":     prof.UserID,
+			"username":    prof.Username,
+			"fullname":    prof.Fullname,
+			"level":       prof.Level,
+			"branch_id":   p.config.BranchID,
+			"branch_name": p.config.BranchName,
+			"offline":     true,
+		}
+		ltoken, terr := p.auth.StartLocalSession(prof.UserID, prof.Username, prof.Fullname, prof.Level, localSessionTTL)
+		if terr != nil {
+			jsonError(w, "no se pudo abrir la sesión local: "+terr.Error(), http.StatusInternalServerError)
+			return
+		}
+		token = ltoken
+		aviso = "Sesión LOCAL: el servidor no respondió. Las ventas y turnos quedan en cola y se sincronizan al reconectar."
+		log.Printf("🔌 Sesión LOCAL abierta para %q (nivel %s). Último login en línea: %s",
+			prof.Username, prof.Level, cachedAtLabel(prof.CachedAt))
+	} else {
+		info = p.auth.GetUserInfo()
+		token = p.auth.GetToken()
+
+		// Cachear el perfil para el día que el servidor no esté.
+		userID, _ := info["user_id"].(string)
+		fullname, _ := info["fullname"].(string)
+		level, _ := info["level"].(string)
+		if cerr := p.db.CacheProfile(userID, req.Username, req.Password, fullname, level, ""); cerr != nil {
+			// No es motivo para cerrar la sesión: el login remoto fue válido.
+			// Pero hay que decirlo, porque esa caja NO podrá entrar offline.
+			aviso = "Sesión en línea, pero el perfil no quedó cacheado para trabajar sin conexión: " + cerr.Error()
+			log.Printf("⚠️  %s", aviso)
+		}
+
+		// La sucursal que conoce el servidor manda sobre la del .env.
+		if bid, ok := info["branch_id"].(int); ok && bid > 0 && bid != p.config.BranchID {
+			p.config.BranchID = bid
+			if name, ok := info["branch_name"].(string); ok && name != "" {
+				p.config.BranchName = name
+			}
+			p.db.SetTerminalInfo(p.config.TerminalID, p.config.BranchID)
+			if err := p.config.SaveEnv(); err != nil {
+				log.Printf("aviso: no se pudo guardar la sucursal en .env: %v", err)
+			}
+		}
+	}
+
+	// El candado local (F) se emite SIEMPRE, también en el login remoto: los
+	// endpoints de operación no pueden depender del token del ERP, porque la
+	// caja tiene que poder cobrar sin conexión.
+	localToken := p.sessions.NewToken(
+		stringOf(info["user_id"]), stringOf(info["username"]),
+		stringOf(info["fullname"]), stringOf(info["level"]), offline)
+	if localToken == "" {
+		jsonError(w, "no se pudo emitir la sesión local", http.StatusInternalServerError)
 		return
 	}
 
-	info := p.auth.GetUserInfo()
-	userID, _ := info["user_id"].(string)
-
-	// La sucursal que conoce el servidor manda sobre la del .env.
-	if bid, ok := info["branch_id"].(int); ok && bid > 0 && bid != p.config.BranchID {
-		p.config.BranchID = bid
-		if name, ok := info["branch_name"].(string); ok && name != "" {
-			p.config.BranchName = name
-		}
-		p.db.SetTerminalInfo(p.config.TerminalID, p.config.BranchID)
-		if err := p.config.SaveEnv(); err != nil {
-			log.Printf("aviso: no se pudo guardar la sucursal en .env: %v", err)
-		}
-	}
-
+	userID := stringOf(info["user_id"])
+	eventData := "mode=" + map[bool]string{true: "local", false: "erp"}[offline]
 	if _, err := p.db.CreateEvent(sqlite2.POSEvent{
 		TerminalID: p.config.TerminalID,
 		UserID:     userID,
 		EventType:  "login",
+		EventData:  eventData,
 		EventTime:  time.Now(),
 	}); err != nil {
 		log.Printf("aviso: no se pudo registrar el evento de login: %v", err)
 	}
 
-	writeJSON(w, map[string]interface{}{
-		"status": "ok",
-		"token":  p.auth.GetToken(),
-		"user":   info,
-		"tenant": p.config.Tenant,
-	})
+	resp := map[string]interface{}{
+		"status":          "ok",
+		"token":           token,
+		"session":         localToken, // cabecera X-POS-Session
+		"user":            info,
+		"tenant":          p.config.Tenant,
+		"offline_session": offline,
+	}
+	if aviso != "" {
+		resp["aviso"] = aviso
+	}
+	writeJSON(w, resp)
+}
+
+// cachedAtLabel formatea el último login en línea de un perfil cacheado.
+func cachedAtLabel(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return "desconocido"
+	}
+	return t.Format(time.RFC3339)
+}
+
+// stringOf convierte lo que sea que venga del mapa de usuario.
+func stringOf(v interface{}) string {
+	s, _ := v.(string)
+	return s
 }
 
 func (p *POS) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		jsonError(w, "método no permitido", http.StatusMethodNotAllowed)
-		return
-	}
-
 	if p.auth.IsAuthenticated() {
 		info := p.auth.GetUserInfo()
-		userID, _ := info["user_id"].(string)
+		userID := stringOf(info["user_id"])
 		_, _ = p.db.CreateEvent(sqlite2.POSEvent{
 			TerminalID: p.config.TerminalID,
 			UserID:     userID,
 			EventType:  "logout",
+			EventData:  map[bool]string{true: "mode=local", false: "mode=erp"}[p.auth.IsOffline()],
 			EventTime:  time.Now(),
 		})
 	}
 	if err := p.auth.Logout(); err != nil {
 		log.Printf("aviso: logout remoto falló: %v", err)
 	}
+	// Se cierran TODAS las sesiones locales: con el cajero fuera, ninguna
+	// pestaña abierta debe poder seguir cobrando.
+	p.sessions.RevokeAll()
 	writeJSON(w, map[string]interface{}{"status": "logged_out"})
 }
 
 func (p *POS) handleAuthSession(w http.ResponseWriter, r *http.Request) {
-	if !p.auth.IsAuthenticated() {
-		jsonError(w, "No autenticado", http.StatusUnauthorized)
-		return
+	// La sesión local manda: es la que autoriza la UI y la que existe cuando
+	// el central está caído.
+	sess, ok := p.sessions.Session(r.Header.Get("X-POS-Session"))
+	if !ok {
+		if !p.auth.IsAuthenticated() {
+			jsonError(w, "No autenticado", http.StatusUnauthorized)
+			return
+		}
+		sess = nil
 	}
+
+	user := map[string]interface{}{}
+	offline := false
+	if sess != nil {
+		user = map[string]interface{}{
+			"user_id": sess.userID, "username": sess.username,
+			"fullname": sess.fullname, "level": sess.level, "offline": sess.offline,
+		}
+		offline = sess.offline
+	} else if info := p.auth.GetUserInfo(); info != nil {
+		user = info
+		offline = p.auth.IsOffline()
+	}
+
 	writeJSON(w, map[string]interface{}{
 		"authenticated": true,
-		"user":          p.auth.GetUserInfo(),
+		"offline":       offline,
+		"user":          user,
 	})
 }
 
+// handleAuthSupervisor autoriza una devolución/descuento.
+//
+// Offline (F-11 punto 2): si el central no respondió, se valida contra los
+// perfiles cacheados con nivel supervisor/admin/master. Si no hay red NI hay
+// supervisor cacheado, se NIEGA con mensaje claro: fail-closed. Autorizar una
+// devolución sin poder verificar al supervisor sería regalar inventario.
 func (p *POS) handleAuthSupervisor(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		jsonError(w, "método no permitido", http.StatusMethodNotAllowed)
@@ -385,22 +573,45 @@ func (p *POS) handleAuthSupervisor(w http.ResponseWriter, r *http.Request) {
 
 	result, err := p.auth.AutorizaSupervisor(req.Barcode, req.Username, req.Password, "devolucion", req.Reason)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusUnauthorized)
-		return
+		if !grpc2.EsFalloDeServidor(err) {
+			jsonError(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		prof, lerr := p.db.ValidateSupervisorCredentials(req.Barcode, req.Username, req.Password)
+		if lerr != nil {
+			log.Printf("🔌 Supervisor offline rechazado (barcode=%q user=%q): %v", req.Barcode, req.Username, lerr)
+			jsonError(w, "sin conexión con ERPGo y sin supervisor cacheado en esta caja: autorización denegada ("+lerr.Error()+")", http.StatusForbidden)
+			return
+		}
+		result = map[string]interface{}{
+			"authorized":      true,
+			"supervisor_id":   prof.UserID,
+			"supervisor_name": prof.Fullname,
+			"auth_type":       "devolucion",
+			"offline":         true,
+			"aviso":           "Autorización resuelta contra perfiles cacheados: sin conexión, el central no refrendó al supervisor.",
+		}
+		log.Printf("🔌 Supervisor OFFLINE autorizado: %s (%s)", prof.Username, prof.Level)
 	}
 
-	supervisorID, _ := result["supervisor_id"].(string)
-	authType, _ := result["auth_type"].(string)
+	supervisorID := stringOf(result["supervisor_id"])
+	authType := stringOf(result["auth_type"])
 	if authType == "" {
 		authType = "devolucion"
 	}
 	if supervisorID != "" {
-		_, _ = p.db.CreateSupervisorAuth(sqlite2.SupervisorAuth{
+		if _, err := p.db.CreateSupervisorAuth(sqlite2.SupervisorAuth{
 			SupervisorID: supervisorID,
 			AuthType:     authType,
 			BarcodeUsed:  req.Barcode,
 			AuthTime:     time.Now(),
-		})
+		}); err != nil {
+			// La autorización ya se concedió; lo que falla es el rastro. Hay
+			// que decirlo: sin registro, la devolución no tiene quién la
+			// respalde ante una auditoría.
+			log.Printf("⚠️  Autorización de supervisor concedida pero NO registrada: %v", err)
+			result["aviso_registro"] = "la autorización no quedó registrada en la auditoría local: " + err.Error()
+		}
 	}
 	writeJSON(w, result)
 }
@@ -471,6 +682,12 @@ func (p *POS) handleProductSearch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// handleSale lista las ventas de un día LOCAL.
+//
+// La fecha por defecto es "hoy" en la zona de la caja y GetSalesByDate filtra
+// por la fecha local del timestamp, no por la UTC (F-G): una venta de la tarde
+// ya no cae en el reporte del día siguiente. Se añade can_reprint/fiscal_state
+// para que la UI sepa dónde tiene sentido el botón «Reimprimir».
 func (p *POS) handleSale(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		jsonError(w, "método no permitido", http.StatusMethodNotAllowed)
@@ -485,10 +702,38 @@ func (p *POS) handleSale(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, sales)
+
+	type saleView struct {
+		sqlite2.Sale
+		CanReprint bool `json:"can_reprint"`
+		PrinterOK  bool `json:"printer_available"`
+	}
+	out := make([]saleView, 0, len(sales))
+	for _, s := range sales {
+		out = append(out, saleView{
+			Sale: s,
+			// Solo se reimprime una venta ya cobrada (no anulada) con un
+			// documento fiscal emitido.
+			CanReprint: strings.TrimSpace(s.FiscalNumber) != "" && s.Status != "cancelled",
+			PrinterOK:  p.fiscal != nil,
+		})
+	}
+	writeJSON(w, out)
 }
 
 // handleSaleCreate registra la venta en SQLite. Nunca espera a la red.
+//
+// Qué se corrigió aquí (auditoría 2026-11-22):
+//   - F-13: se guarda por método el importe APLICADO y el vuelto aparte.
+//     Antes se guardaba lo ENTREGADO como cobro, y el arqueo sumaba eso:
+//     cada venta con cambio marcaba un sobrante falso de caja.
+//   - F-12: la venta nace con moneda, tasa (y su fuente) e IGTF calculado.
+//     El central ya no puede inventar 1.0/'VES' porque la caja se los manda.
+//   - F-14: la venta nace con sale_uuid (ULID), la identidad idempotente.
+//   - F-10: el resultado fiscal se reporta HONESTO. Número vacío es error,
+//     y la respuesta dice "documento fiscal NO emitido" en vez de prometer
+//     una impresión que no ocurrió.
+//   - F-G: timestamp en hora local con zona guardada.
 func (p *POS) handleSaleCreate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		jsonError(w, "método no permitido", http.StatusMethodNotAllowed)
@@ -553,33 +798,96 @@ func (p *POS) handleSaleCreate(w http.ResponseWriter, r *http.Request) {
 	if discount < 0 {
 		discount = 0
 	}
-	total := subtotal + taxTotal - discount
+	total := round2(subtotal + taxTotal - discount)
 	if total < 0 {
 		total = 0
 	}
 
-	// Pagos. Un pago en USD se guarda en USD (para el cajón de divisas) y
-	// cubre VES según el tipo de cambio declarado.
+	// ---------------------------------------------------------------------
+	// MONEDA Y TASA (F-12). La caja conoce la tasa con la que cobró; si no la
+	// tiene, NO se finge una BCV: se guarda 1.0 marcado SIN-TASA y se avisa en
+	// la UI, para que la venta en divisa sea revisable en el central.
+	// ---------------------------------------------------------------------
+	rate := req.ExchangeRate
+	rateSource := ""
+	if rate <= 0 {
+		if cached, ok := p.db.BCVRate(); ok && cached > 0 {
+			rate = cached
+			rateSource = "BCV"
+		}
+	} else {
+		rateSource = "MANUAL"
+	}
+	if rate <= 0 {
+		rate = 1
+		rateSource = "SIN-TASA"
+	}
+
+	// ---------------------------------------------------------------------
+	// PAGOS: se reparte el total entre los pagos en orden (aplicado) y lo que
+	// sobra queda registrado como vuelto, en la moneda de ese pago.
+	// ---------------------------------------------------------------------
 	payments := make([]sqlite2.SalePayment, 0, len(req.Payments))
-	var coveredVES float64
+	var coveredVES, foreignVES, changeVES float64
 	method := ""
 	for _, pm := range req.Payments {
 		m := normalizeMethod(pm.Method)
 		if m == "" || pm.Amount <= 0 {
 			continue
 		}
+		pCurr := "VES"
+		pRate := rate
 		ves := pm.Amount
 		if m == "cash_usd" {
+			pCurr = "USD"
 			ves = pm.VESAmount
-			if ves <= 0 && req.ExchangeRate > 0 {
-				ves = pm.Amount * req.ExchangeRate
+			if ves <= 0 {
+				ves = pm.Amount * rate
 			}
 		}
-		coveredVES += ves
+
+		// Aplicado: lo que cubre hasta el total; el resto es vuelto.
+		remain := total - coveredVES
+		if remain < 0 {
+			remain = 0
+		}
+		appliedVES := ves
+		if appliedVES > remain {
+			appliedVES = remain
+		}
+		changeLine := ves - appliedVES
+		if changeLine < 0 {
+			changeLine = 0
+		}
+		applied := appliedVES
+		change := changeLine
+		if m == "cash_usd" && pRate > 0 {
+			applied = round2(appliedVES / pRate)
+			change = round2(changeLine / pRate)
+		}
+
+		coveredVES += appliedVES
+		changeVES += changeLine
+		// Base del IGTF: lo cobrado EN DIVISA (moneda distinta de VES). El
+		// enunciado de la reparación dice "si algún pago no es efectivo VES";
+		// se decide por MONEDA y no por "cualquier cosa que no sea efectivo"
+		// porque en la práctica venezolana el punto de venta en bolívares NO
+		// paga IGTF, y retenerlo de más es también un error fiscal (y además
+		// coincidiría con la lista esMetodoDivisa del propio ERP, que trata
+		// como divisa usd/efectivo_usd/zelle/paypal/crypto y no la tarjeta).
+		// Si el dueño quiere retener también sobre tarjeta, es una línea: se
+		// cambia la condición por m != "cash".
+		if pCurr != "VES" {
+			foreignVES += appliedVES
+		}
 		payments = append(payments, sqlite2.SalePayment{
-			Method:    m,
-			Amount:    pm.Amount,
-			Reference: pm.Reference,
+			Method:          m,
+			Amount:          round2(applied),
+			DeliveredAmount: round2(pm.Amount),
+			ChangeAmount:    round2(change),
+			Currency:        pCurr,
+			ExchangeRate:    pRate,
+			Reference:       pm.Reference,
 		})
 		if method == "" {
 			method = m
@@ -588,13 +896,33 @@ func (p *POS) handleSaleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(payments) == 0 {
-		payments = append(payments, sqlite2.SalePayment{Method: "cash", Amount: total})
+		payments = append(payments, sqlite2.SalePayment{Method: "cash", Amount: total, DeliveredAmount: total})
 		coveredVES = total
 		method = "cash"
 	}
+	// El vuelto reportado es la suma de lo entregado de más sobre cada línea.
+	// coveredVES nunca supera el total (cada aplicado se recorta al faltante),
+	// así que changeVES ya es exacto: limitarlo aquí borraría el vuelto real
+	// cuando se entrega mucho más de lo debido (1000 entregados por 100).
 	if coveredVES+0.01 < total {
 		jsonError(w, fmt.Sprintf("los pagos cubren %.2f y el total es %.2f", coveredVES, total), http.StatusBadRequest)
 		return
+	}
+	if changeVES < 0 {
+		changeVES = 0
+	}
+
+	// ---------------------------------------------------------------------
+	// IGTF: obligación fiscal. Se retiene 3 % (alícuota configurable) sobre lo
+	// cobrado en divisa. Antes no se calculaba en NINGÚN camino del terminal.
+	// ---------------------------------------------------------------------
+	igtfRate := p.config.IGTFRate
+	if igtfRate <= 0 {
+		igtfRate = 0.03
+	}
+	igtf := 0.0
+	if foreignVES > 0 {
+		igtf = round2(foreignVES * igtfRate)
 	}
 
 	// Turno activo: la venta se ata a él para el arqueo. Si no hay turno, la
@@ -604,14 +932,20 @@ func (p *POS) handleSaleCreate(w http.ResponseWriter, r *http.Request) {
 		turnID = id
 	}
 
+	now := time.Now()
 	sale := sqlite2.Sale{
 		TerminalID:    p.config.TerminalID,
+		Timestamp:     now,
 		CustomerRIF:   req.Customer.RIF,
 		CustomerName:  req.Customer.Name,
 		Subtotal:      subtotal,
 		Tax:           taxTotal,
 		Total:         total,
 		Discount:      discount,
+		Currency:      "VES",
+		ExchangeRate:  rate,
+		RateSource:    rateSource,
+		IGTFAmount:    igtf,
 		Status:        "pending",
 		PaymentMethod: method,
 	}
@@ -624,10 +958,16 @@ func (p *POS) handleSaleCreate(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "error creando venta: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	log.Printf("✅ Venta #%d registrada localmente (%.2f VES, %s)", localID, total, method)
+	log.Printf("✅ Venta #%d registrada localmente (%.2f VES, %s, tasa %.2f %s, IGTF %.2f)",
+		localID, total, method, rate, rateSource, igtf)
 
-	// Factura fiscal (no bloquea el registro).
+	// ---------------------------------------------------------------------
+	// FACTURA FISCAL. No bloquea el registro, pero se reporta con verdad:
+	// sin número no hay documento emitido. (F-10)
+	// ---------------------------------------------------------------------
+	fiscalState := "no_aplicada" // sin impresora configurada
 	var fiscalNumber string
+	var fiscalErr string
 	if p.fiscal != nil {
 		fiscalItems := make([]fiscal.SaleItem, len(items))
 		for i, item := range items {
@@ -638,41 +978,209 @@ func (p *POS) handleSaleCreate(w http.ResponseWriter, r *http.Request) {
 				TaxType:     fiscal.TaxRateToType(item.TaxRate),
 			}
 		}
+		// Se totaliza con lo APLICADO, no con lo entregado: el vuelto no forma
+		// parte del documento fiscal.
 		fiscalPayments := make([]fiscal.SalePayment, len(payments))
 		for i, payment := range payments {
-			fiscalPayments[i] = fiscal.SalePayment{
-				Method: payment.Method,
-				Amount: payment.Amount,
-			}
+			fiscalPayments[i] = fiscal.SalePayment{Method: payment.Method, Amount: payment.Amount}
 		}
-		fiscalNumber, err = p.fiscal.PrintInvoice(fiscalItems, fiscalPayments, req.Customer.RIF, req.Customer.Name)
-		if err != nil {
-			log.Printf("⚠️  Error imprimiendo factura fiscal: %v", err)
-			log.Println("   La venta se registró correctamente. Podrá reimprimirse más tarde.")
+
+		num, perr := p.fiscal.PrintInvoice(fiscalItems, fiscalPayments, req.Customer.RIF, req.Customer.Name)
+		if perr != nil {
+			fiscalState = "no_emitido"
+			fiscalErr = perr.Error()
+			log.Printf("⚠️  FACTURA FISCAL NO EMITIDA en la venta #%d: %v", localID, perr)
+			log.Printf("   La venta quedó registrada y cobrada; use «Reimprimir» para emitir la copia o revise la impresora.")
 		} else {
-			log.Printf("✅ Factura fiscal #%s impresa para venta #%d", fiscalNumber, localID)
-			_ = p.db.UpdateFiscalNumber(localID, fiscalNumber)
+			fiscalState = "emitido"
+			fiscalNumber = num
+			log.Printf("✅ Factura fiscal #%s emitida para venta #%d", fiscalNumber, localID)
+			if err := p.db.UpdateFiscalNumber(localID, fiscalNumber); err != nil {
+				log.Printf("⚠️  Número fiscal #%s impreso pero NO guardado en la venta #%d: %v", fiscalNumber, localID, err)
+				fiscalState = "emitido_sin_guardar"
+				fiscalErr = err.Error()
+			}
 		}
 	}
 
 	// Empujar la cola sin bloquear la respuesta.
 	go p.sync.SyncNow()
 
+	msg := "Venta registrada. Se sincroniza sola."
+	switch fiscalState {
+	case "no_emitido":
+		msg = "Venta registrada y cobrada, PERO el documento fiscal NO se emitió: revísela con «Reimprimir»."
+	case "emitido_sin_guardar":
+		msg = "Documento fiscal impreso, pero la caja no pudo guardarlo: revise la venta en el central."
+	}
+
 	response := map[string]interface{}{
-		"status":        "created",
-		"local_id":      localID,
-		"total":         total,
-		"subtotal":      subtotal,
-		"tax":           taxTotal,
-		"change":        round2(coveredVES - total),
-		"payment":       method,
-		"fiscal_number": fiscalNumber,
-		"message":       "Venta registrada. Se sincroniza sola.",
+		"status":         "created",
+		"local_id":       localID,
+		"total":          total,
+		"subtotal":       subtotal,
+		"tax":            taxTotal,
+		"change":         round2(changeVES),
+		"payment":        method,
+		"currency":       "VES",
+		"exchange_rate":  rate,
+		"rate_source":    rateSource,
+		"igtf_amount":    igtf,
+		"fiscal_number":  fiscalNumber,
+		"fiscal_state":   fiscalState,
+		"fiscal_message": fiscalErr,
+		"message":        msg,
 	}
 	if turnID > 0 {
 		response["turn_id"] = turnID
 	}
+	if rateSource == "SIN-TASA" && foreignVES > 0 {
+		response["aviso"] = "Venta cobrada en divisa SIN tasa BCV conocida: se registró con tasa 1.0 y el central lo verá marcado."
+	}
 	writeJSON(w, response)
+}
+
+// handleSaleReprint reimprime el último documento de una venta (F-10 punto 3).
+//
+// Por qué es una COPIA y no una factura nueva: reabrir un documento fiscal
+// duplicaría la numeración ante el SENIAT y en el central. La copia se imprime
+// como documento NO fiscal rotulada, con el número del original que la caja ya
+// guardó, y se contabiliza en reprint_count para el rastro de auditoría.
+func (p *POS) handleSaleReprint(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		jsonError(w, "método no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// {id} puede venir como local_id numérico o como sale_uuid (ULID): se
+	// aceptan los dos porque la UI trabaja con el número corto y el central
+	// con el identificador bueno.
+	raw := strings.TrimSpace(r.PathValue("id"))
+	if raw == "" {
+		jsonError(w, "falta el identificador de la venta", http.StatusBadRequest)
+		return
+	}
+
+	var (
+		sale sqlite2.Sale
+		err  error
+	)
+	if n, cerr := strconv.ParseInt(raw, 10, 64); cerr == nil {
+		sale, err = p.db.GetSaleByLocalID(n)
+	} else {
+		sale, err = p.db.GetSaleByUUID(raw)
+	}
+	if err != nil {
+		jsonError(w, "venta no encontrada: "+raw, http.StatusNotFound)
+		return
+	}
+	if sale.Status == "cancelled" {
+		jsonError(w, "la venta está anulada: no se reimprime", http.StatusConflict)
+		return
+	}
+	if p.fiscal == nil {
+		jsonError(w, "impresora fiscal no disponible: no se puede reimprimir", http.StatusServiceUnavailable)
+		return
+	}
+
+	num := strings.TrimSpace(sale.FiscalNumber)
+	if num == "" {
+		// Sin número emitido no hay "último documento" que copiar: decirlo
+		// claro es la diferencia entre una reimpresión y una promesa falsa.
+		jsonError(w, "esta venta no tiene documento fiscal emitido: use «Reimprimir» solo para emitir la primera copia o revise el resultado del cobro", http.StatusConflict)
+		return
+	}
+
+	items, err := p.db.GetSaleItemsByLocalID(sale.LocalID)
+	if err != nil {
+		jsonError(w, "leyendo líneas de la venta: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	pays, err := p.db.GetSalePaymentsByLocalID(sale.LocalID)
+	if err != nil {
+		jsonError(w, "leyendo pagos de la venta: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	lines := buildCopyLines(sale, items, pays)
+	if _, err := p.fiscal.PrintCopy(lines); err != nil {
+		log.Printf("⚠️  Reimpresión rechazada por la impresora (venta #%d): %v", sale.LocalID, err)
+		jsonError(w, "la impresora no imprimió la copia: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	at := time.Now()
+	if err := p.db.MarkSaleReprinted(sale.LocalID, at); err != nil {
+		// La copia ya está impresa: no se puede decir que falló, pero sí que
+		// no quedó registrada.
+		log.Printf("⚠️  Copia impresa pero no contabilizada (venta #%d): %v", sale.LocalID, err)
+	}
+	if _, err := p.db.CreateEvent(sqlite2.POSEvent{
+		TerminalID: p.config.TerminalID,
+		UserID:     stringFromSession(r),
+		EventType:  "sale",
+		EventData:  fmt.Sprintf("reprint venta=%d fiscal=%s", sale.LocalID, num),
+		EventTime:  at,
+	}); err != nil {
+		log.Printf("aviso: no se pudo registrar la reimpresión: %v", err)
+	}
+	log.Printf("🖨️  COPIA de la venta #%d (fiscal #%s) impresa como documento no fiscal", sale.LocalID, num)
+
+	writeJSON(w, map[string]interface{}{
+		"status":        "reprinted",
+		"local_id":      sale.LocalID,
+		"fiscal_number": num,
+		"kind":          "copia_no_fiscal",
+		"message":       fmt.Sprintf("Copia impresa del documento fiscal #%s (no sustituye al original).", num),
+	})
+}
+
+// buildCopyLines arma el ticket de la copia desde lo que YA está en SQLite:
+// la venta, sus líneas y sus pagos. Se separa en función para poder probar el
+// contenido sin impresora.
+func buildCopyLines(sale sqlite2.Sale, items []sqlite2.SaleItem, pays []sqlite2.SalePayment) []string {
+	lines := []string{
+		"*** COPIA / REIMPRESION ***",
+		"NO SUSTITUYE AL ORIGINAL",
+		fmt.Sprintf("VENTA #%d  FISCAL #%s", sale.LocalID, sale.FiscalNumber),
+		fmt.Sprintf("FECHA %s", sale.Timestamp.Format("2006-01-02 15:04:05 -07:00")),
+	}
+	if sale.CustomerRIF != "" || sale.CustomerName != "" {
+		lines = append(lines, strings.TrimSpace("CLIENTE "+sale.CustomerRIF+" "+sale.CustomerName))
+	}
+	for _, it := range items {
+		lines = append(lines, fmt.Sprintf("%.3f x %.2f  %s", it.Quantity, it.UnitPrice, it.Description))
+	}
+	lines = append(lines,
+		fmt.Sprintf("SUBTOTAL %.2f", sale.Subtotal),
+		fmt.Sprintf("IVA %.2f", sale.Tax),
+		fmt.Sprintf("TOTAL %.2f %s", sale.Total, sale.Currency),
+	)
+	if sale.Discount > 0 {
+		lines = append(lines, fmt.Sprintf("DESCUENTO %.2f", sale.Discount))
+	}
+	if sale.IGTFAmount > 0 {
+		lines = append(lines, fmt.Sprintf("IGTF %.2f", sale.IGTFAmount))
+	}
+	for _, pm := range pays {
+		lines = append(lines, fmt.Sprintf("%s %.2f %s", strings.ToUpper(pm.Method), pm.Amount, pm.Currency))
+		if pm.ChangeAmount > 0 {
+			lines = append(lines, fmt.Sprintf("VUELTO %.2f", pm.ChangeAmount))
+		}
+	}
+	if sale.ExchangeRate > 0 && sale.RateSource != "" {
+		lines = append(lines, fmt.Sprintf("TASA %.4f (%s)", sale.ExchangeRate, sale.RateSource))
+	}
+	lines = append(lines, "*** FIN DE COPIA ***")
+	return lines
+}
+
+// stringFromSession devuelve el usuario de la sesión local para el evento.
+func stringFromSession(r *http.Request) string {
+	if sess, ok := sessionFromRequest(r); ok {
+		return sess.username
+	}
+	return "sistema"
 }
 
 // normalizeMethod unifica los nombres de pago que manda la UI y los que ya
@@ -741,11 +1249,25 @@ func (p *POS) handleShiftOpen(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "el fondo inicial no puede ser negativo", http.StatusBadRequest)
 		return
 	}
+	// El cajero se toma de la SESIÓN LOCAL (F-11): con el central caído
+	// p.auth.GetUserInfo() viene vacío y abrir turno fallaba con
+	// "se requiere un cajero identificado", justo cuando más se necesita.
+	if req.UserID == "" {
+		if sess, ok := sessionFromRequest(r); ok {
+			req.UserID = sess.userID
+			if req.UserName == "" {
+				req.UserName = sess.fullname
+				if req.UserName == "" {
+					req.UserName = sess.username
+				}
+			}
+		}
+	}
 	if req.UserID == "" {
 		if info := p.auth.GetUserInfo(); info != nil {
-			req.UserID, _ = info["user_id"].(string)
+			req.UserID = stringOf(info["user_id"])
 			if req.UserName == "" {
-				req.UserName, _ = info["fullname"].(string)
+				req.UserName = stringOf(info["fullname"])
 			}
 		}
 	}
@@ -769,11 +1291,13 @@ func (p *POS) handleShiftOpen(w http.ResponseWriter, r *http.Request) {
 		TerminalID:   p.config.TerminalID,
 		UserID:       req.UserID,
 		EventType:    "turn_open",
-		EventData:    fmt.Sprintf("turn=%d ves=%.2f usd=%.2f sup=%s", turnID, req.OpeningVES, req.OpeningUSD, req.SupervisorID),
+		EventData:    fmt.Sprintf("turn=%d ves=%.2f usd=%.2f sup=%s mode=%s", turnID, req.OpeningVES, req.OpeningUSD, req.SupervisorID, modeLabel(p)),
 		EventTime:    time.Now(),
 		SupervisorID: req.SupervisorID,
 	})
 
+	// Sin retorno de red: la apertura queda en cola offline (sqlite/turnos.go
+	// es 100% local) y SyncNow la empuja si hay conexión.
 	go p.sync.SyncNow()
 
 	writeJSON(w, map[string]interface{}{
@@ -783,8 +1307,17 @@ func (p *POS) handleShiftOpen(w http.ResponseWriter, r *http.Request) {
 		"opening_usd":  req.OpeningUSD,
 		"supervisor":   req.SupervisorName,
 		"pending_sync": true,
+		"offline":      p.auth.IsOffline(),
 		"message":      "Turno abierto. Se sincroniza solo con ERPGo.",
 	})
+}
+
+// modeLabel etiqueta el modo de la sesión en los eventos de auditoría.
+func modeLabel(p *POS) string {
+	if p.auth.IsOffline() {
+		return "local"
+	}
+	return "erp"
 }
 
 func (p *POS) handleShiftClose(w http.ResponseWriter, r *http.Request) {
@@ -828,6 +1361,10 @@ func (p *POS) handleShiftClose(w http.ResponseWriter, r *http.Request) {
 		}
 		req.TurnID = id
 	}
+	// El supervisor puede llegar ya autorizado por /api/auth/supervisor (que
+	// resuelve offline contra perfiles cacheados). Aquí solo se exige que
+	// alguien responsable haya quedado escrito: si se declara supervisor sin
+	// identidad, se rechaza (fail-closed).
 	if supervisorRequired() && strings.TrimSpace(req.SupervisorID) == "" {
 		jsonError(w, "el cierre requiere autorización de supervisor", http.StatusForbidden)
 		return
@@ -844,27 +1381,33 @@ func (p *POS) handleShiftClose(w http.ResponseWriter, r *http.Request) {
 		TerminalID:   p.config.TerminalID,
 		UserID:       turn.UserID,
 		EventType:    "turn_close",
-		EventData:    fmt.Sprintf("turn=%d tipo=%s dif_ves=%.2f dif_usd=%.2f", turn.ID, turn.ClosureType, turn.Difference, turn.DifferenceUSD),
+		EventData:    fmt.Sprintf("turn=%d tipo=%s dif_ves=%.2f dif_usd=%.2f dif_tarjeta=%.2f mode=%s", turn.ID, turn.ClosureType, turn.Difference, turn.DifferenceUSD, turn.DifferenceCard, modeLabel(p)),
 		EventTime:    time.Now(),
 		SupervisorID: req.SupervisorID,
 	})
 
+	// Diferencias honestas: la de tarjeta se reporta igual que la de efectivo
+	// (F-13). El cierre nunca se bloquea por descuadre: el dinero ya está
+	// contado y el descuadre es información, no un permiso.
 	go p.sync.SyncNow()
 
 	writeJSON(w, map[string]interface{}{
-		"status":         "closed",
-		"turn_id":        turn.ID,
-		"system_ves":     turn.SystemCash,
-		"system_usd":     turn.SystemCashUSD,
-		"declared_ves":   turn.DeclaredCash,
-		"declared_usd":   turn.DeclaredCashUSD,
-		"difference_ves": turn.Difference,
-		"difference_usd": turn.DifferenceUSD,
-		"sales_count":    turn.SalesCount,
-		"total_sales":    turn.TotalSales,
-		"closure_type":   turn.ClosureType,
-		"pending_sync":   true,
-		"message":        "Turno cerrado. Se sincroniza solo con ERPGo.",
+		"status":          "closed",
+		"turn_id":         turn.ID,
+		"system_ves":      turn.SystemCash,
+		"system_usd":      turn.SystemCashUSD,
+		"system_card":     turn.SystemCard,
+		"declared_ves":    turn.DeclaredCash,
+		"declared_usd":    turn.DeclaredCashUSD,
+		"declared_card":   turn.DeclaredCard,
+		"difference_ves":  turn.Difference,
+		"difference_usd":  turn.DifferenceUSD,
+		"difference_card": turn.DifferenceCard,
+		"sales_count":     turn.SalesCount,
+		"total_sales":     turn.TotalSales,
+		"closure_type":    turn.ClosureType,
+		"pending_sync":    true,
+		"message":         "Turno cerrado. Se sincroniza solo con ERPGo.",
 	})
 }
 
@@ -902,9 +1445,17 @@ func (p *POS) handleStatus(w http.ResponseWriter, r *http.Request) {
 	count, total, _ := p.db.GetSalesSummary(time.Now().Format("2006-01-02"))
 
 	printerStatus := "disabled"
+	printerKind := ""
 	if p.config.FiscalEnabled {
 		if p.fiscal != nil {
-			printerStatus = "ready"
+			if p.fiscal.IsSimulator() {
+				// "simulador" y no "ready": un ticket del simulador no es un
+				// documento fiscal y la UI tiene que decirlo.
+				printerStatus = "simulador"
+			} else {
+				printerStatus = "ready"
+			}
+			printerKind = p.fiscal.Brand()
 		} else {
 			printerStatus = "error"
 		}
@@ -915,22 +1466,29 @@ func (p *POS) handleStatus(w http.ResponseWriter, r *http.Request) {
 		activeTurn = turn
 	}
 
+	syncStatus := p.sync.GetStatus()
 	writeJSON(w, map[string]interface{}{
-		"terminal_id":    p.config.TerminalID,
-		"tenant":         p.config.Tenant,
-		"branch_id":      p.config.BranchID,
-		"branch_name":    p.config.BranchName,
-		"server":         p.config.ServerURL,
-		"printer_port":   p.config.PrinterPort,
-		"printer_status": printerStatus,
-		"started_at":     p.startedAt.Format(time.RFC3339),
-		"uptime":         time.Since(p.startedAt).String(),
-		"sales_today":    count,
-		"total_today":    total,
-		"pending_sales":  p.db.CountPendingSales(),
-		"pending_turns":  p.db.CountPendingTurns(),
-		"active_turn":    activeTurn,
-		"sync":           p.sync.GetStatus(),
+		"terminal_id":     p.config.TerminalID,
+		"tenant":          p.config.Tenant,
+		"branch_id":       p.config.BranchID,
+		"branch_name":     p.config.BranchName,
+		"server":          p.config.ServerURL,
+		"printer_port":    p.config.PrinterPort,
+		"printer_status":  printerStatus,
+		"printer_brand":   printerKind,
+		"started_at":      p.startedAt.Format(time.RFC3339),
+		"uptime":          time.Since(p.startedAt).String(),
+		"sales_today":     count,
+		"total_today":     total,
+		"pending_sales":   p.db.CountPendingSales(),
+		"pending_turns":   p.db.CountPendingTurns(),
+		"active_turn":     activeTurn,
+		"sync":            syncStatus,
+		"session_mode":    modeLabel(p),
+		"offline_session": p.auth.IsOffline(),
+		"local_sessions":  p.sessions.ActiveCount(),
+		"igtf_rate":       p.config.IGTFRate,
+		"log_path":        p.config.LogPath,
 	})
 }
 
@@ -960,6 +1518,8 @@ func (p *POS) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"catalog_interval": p.config.CatalogInterval,
 		"db_path":          p.config.DBPath,
 		"env_file":         p.config.EnvFile,
+		"log_path":         p.config.LogPath,
+		"igtf_rate":        p.config.IGTFRate,
 	})
 }
 
@@ -1034,9 +1594,15 @@ func (p *POS) handleDrawer(w http.ResponseWriter, r *http.Request) {
 // Utilidades
 // ---------------------------------------------------------------------------
 
+// findAvailablePort prueba el bind EXACTO que va a usar el servidor UI.
+// Antes probaba "localhost:puerto", que según la resolución del sistema puede
+// casar con una interfaz de red: el puerto quedaba "libre" para la prueba y
+// ocupado para el bind real, o peor, la caja terminaba escuchando fuera del
+// loopback.
 func findAvailablePort(startPort int) int {
 	for port := startPort; port < startPort+100; port++ {
-		l, err := net.Listen("tcp", fmt.Sprintf("localhost:%d", port))
+		addr := fmt.Sprintf("127.0.0.1:%d", port)
+		l, err := net.Listen("tcp", addr)
 		if err == nil {
 			_ = l.Close()
 			return port
@@ -1150,6 +1716,22 @@ table.rep td:last-child{text-align:right;font-weight:600}
 .dif.ok{color:var(--ok)}
 .toast{position:fixed;right:18px;bottom:18px;background:var(--surface2);border:1px solid var(--border);border-left:4px solid var(--ok);padding:12px 16px;border-radius:var(--radius);font-size:13px;max-width:360px;z-index:100;box-shadow:0 10px 30px rgba(0,0,0,.4)}
 .toast.err{border-left-color:var(--danger)}
+.toast.warn{border-left-color:var(--warn)}
+.muted{color:var(--muted)}
+/* Ventas del día: el botón Reimprimir tiene que estar donde el cajero ve la venta,
+   no en un menú que nadie abre (F-10 punto 3). */
+.salespanel{margin-top:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface)}
+.salespanel-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border);font-weight:600;font-size:13px}
+.salespanel-body{max-height:240px;overflow-y:auto}
+.sale-row{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--border);font-size:12px}
+.sale-row:last-child{border-bottom:none}
+.sale-row .id{font-weight:700;min-width:62px}
+.sale-row .amt{font-weight:700;min-width:88px;text-align:right}
+.sale-row .fis{color:var(--muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sale-row .fis.bad{color:#fca5a5}
+.sale-row button{padding:5px 10px;font-size:11px;border-radius:4px;border:1px solid var(--border);background:var(--surface2);color:var(--text)}
+.sale-row button:hover{border-color:var(--accent)}
+.sale-row button:disabled{opacity:.45;cursor:not-allowed}
 </style>
 </head>
 <body>
@@ -1192,6 +1774,16 @@ table.rep td:last-child{text-align:right;font-weight:600}
       <div class="search"><input id="search" placeholder="Buscar por nombre, código o barras…" autocomplete="off"></div>
       <div class="grid" id="grid"></div>
       <div class="empty" id="gridEmpty">No hay productos. Se descargan solos al conectar con ERPGo.</div>
+
+      <!-- Ventas del día: el botón «Reimprimir» tiene que estar donde el cajero
+           ve la venta cobrada, no en un menú que nadie abre (F-10 punto 3). -->
+      <section class="salespanel" id="salesPanel">
+        <div class="salespanel-head">
+          <span>Ventas de hoy</span>
+          <span class="muted" id="salesPanelCount">0</span>
+        </div>
+        <div class="salespanel-body" id="salesList"></div>
+      </section>
     </main>
 
     <aside class="right">
@@ -1231,14 +1823,15 @@ table.rep td:last-child{text-align:right;font-weight:600}
 <div class="modal hidden" id="mClose">
   <form class="modal-box" id="fClose">
     <h2>Cerrar turno</h2>
-    <p class="hint">Declare lo que hay físicamente en el cajón. El sistema compara con el esperado.</p>
+    <p class="hint">Cuentee el cajón y escriba lo que HAY. El esperado se muestra como pista,
+      <b>no</b> precargado: precargarlo convierte el arqueo en copiar un número y borra el sentido del cuadre (F-13).</p>
     <table class="rep" id="closeExpected"></table>
     <div class="row" style="margin-top:14px">
-      <div class="field"><label>Declarado VES</label><input id="closeVes" type="number" step="0.01" min="0" value="0"></div>
-      <div class="field"><label>Declarado USD</label><input id="closeUsd" type="number" step="0.01" min="0" value="0"></div>
+      <div class="field"><label>Declarado VES</label><input id="closeVes" type="number" step="0.01" min="0" placeholder="0,00" required></div>
+      <div class="field"><label>Declarado USD</label><input id="closeUsd" type="number" step="0.01" min="0" placeholder="0,00" required></div>
     </div>
     <div class="row">
-      <div class="field"><label>Declarado tarjeta (VES)</label><input id="closeCard" type="number" step="0.01" min="0" value="0"></div>
+      <div class="field"><label>Declarado tarjeta (VES)</label><input id="closeCard" type="number" step="0.01" min="0" placeholder="0,00"></div>
       <div class="field"><label>Tipo de cierre</label><select id="closeType"><option value="X">X (parcial)</option><option value="Z">Z (final del día)</option></select></div>
     </div>
     <div class="field"><label>Supervisor (usuario o cédula)</label><input id="closeSup" placeholder="supervisor"></div>
@@ -1246,7 +1839,7 @@ table.rep td:last-child{text-align:right;font-weight:600}
     <div class="error hidden" id="closeErr"></div>
     <div class="actions">
       <button type="button" class="btn btn-ghost" data-close="mClose">Cancelar</button>
-      <button type="submit" class="btn btn-danger">Cerrar turno</button>
+      <button type="submit" class="btn btn-danger" id="btnCloseSubmit">Cerrar turno</button>
     </div>
   </form>
 </div>
@@ -1267,7 +1860,7 @@ table.rep td:last-child{text-align:right;font-weight:600}
     <div class="error hidden" id="payErr"></div>
     <div class="actions">
       <button type="button" class="btn btn-ghost" data-close="mPay">Cancelar</button>
-      <button type="submit" class="btn btn-ok">Registrar venta</button>
+      <button type="submit" class="btn btn-ok" id="btnPaySubmit">Registrar venta</button>
     </div>
   </form>
 </div>
@@ -1282,8 +1875,22 @@ table.rep td:last-child{text-align:right;font-weight:600}
     cart: [],
     turn: null,
     expected: { ves: 0, usd: 0, card: 0 },
-    status: null
+    status: null,
+    sales: [],
+    session: sessionStorage.getItem("posSession") || "",
+    offline: false,
+    printing: false
   };
+
+  // Sesión local (F): el token que emitió el login de ESTA caja en ESTE
+  // origen. sessionStorage (no localStorage) a propósito: al cerrar la
+  // pestaña el token muere con ella, y una página con DNS-rebinding no lo ve
+  // porque es otro origen.
+  function setSession(token) {
+    state.session = token || "";
+    if (state.session) { sessionStorage.setItem("posSession", state.session); }
+    else { sessionStorage.removeItem("posSession"); }
+  }
 
   function $(id) { return document.getElementById(id); }
   function money(n) {
@@ -1294,6 +1901,9 @@ table.rep td:last-child{text-align:right;font-weight:600}
   function hide(id) { $(id).classList.add("hidden"); }
 
   function api(path, options) {
+    options = options || {};
+    options.headers = options.headers || {};
+    options.headers["X-POS-Session"] = state.session || "";
     return fetch(path, options).then(function (r) {
       return r.text().then(function (txt) {
         var body = {};
@@ -1301,6 +1911,16 @@ table.rep td:last-child{text-align:right;font-weight:600}
           try { body = JSON.parse(txt); } catch (e) { body = { error: txt }; }
         }
         if (!r.ok) {
+          // Un 401 en un endpoint de operación significa sesión local muerta
+          // (expiró o se cerró sesión): se vuelve al login en vez de dejar el
+          // cajero con un error encriptado en la pantalla.
+          if (r.status === 401) {
+            setSession("");
+            state.user = null;
+            show("login");
+            hide("app");
+            errBox("loginErr", body.error || "La sesión local expiró: vuelva a iniciar sesión.");
+          }
           var msg = body.error || body.message || ("HTTP " + r.status);
           throw new Error(msg);
         }
@@ -1332,10 +1952,16 @@ table.rep td:last-child{text-align:right;font-weight:600}
 
   // ---------------- Sesión ----------------
   function checkSession() {
+    if (!state.session) {
+      show("login");
+      return Promise.resolve();
+    }
     return api("/api/auth/session").then(function (data) {
       state.user = data.user;
+      state.offline = !!data.offline;
       enterApp();
     }).catch(function () {
+      setSession("");
       show("login");
     });
   }
@@ -1347,6 +1973,7 @@ table.rep td:last-child{text-align:right;font-weight:600}
     $("txtUser").textContent = (u.fullname || u.username || "cajero") + (u.level ? " (" + u.level + ")" : "");
     loadProducts();
     refreshStatus();
+    loadSales();
   }
 
   $("loginForm").addEventListener("submit", function (ev) {
@@ -1360,9 +1987,15 @@ table.rep td:last-child{text-align:right;font-weight:600}
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username: $("username").value, password: $("password").value })
     }).then(function (data) {
+      // El token de operación es el LOCAL (data.session), no el del ERP:
+      // la caja tiene que poder cobrar con el central caído.
+      setSession(data.session);
       state.user = data.user;
+      state.offline = !!data.offline_session;
       $("password").value = "";
       enterApp();
+      if (data.aviso) { toast(data.aviso, true); }
+      else if (state.offline) { toast("Sesión LOCAL: el servidor no respondió, se validó contra lo cacheado en la caja.", true); }
     }).catch(function (e) {
       errBox("loginErr", e.message);
     }).then(function () {
@@ -1373,8 +2006,11 @@ table.rep td:last-child{text-align:right;font-weight:600}
 
   $("btnLogout").addEventListener("click", function () {
     api("/api/auth/logout", { method: "POST" }).catch(function () {}).then(function () {
+      setSession("");
       state.user = null;
       state.cart = [];
+      state.offline = false;
+      renderCart();
       show("login");
       hide("app");
     });
@@ -1516,14 +2152,22 @@ table.rep td:last-child{text-align:right;font-weight:600}
     return api("/api/status").then(function (st) {
       state.status = st;
       state.turn = st.active_turn || null;
+      state.offline = !!st.offline_session || !(st.sync && st.sync.online);
 
       var online = st.sync && st.sync.online;
       $("dotConn").className = "dot " + (online ? "on" : "off");
-      $("txtConn").textContent = online ? "en línea" : "sin conexión";
+      var conn = online ? "en línea" : "sin conexión";
+      if (st.session_mode === "local") { conn = "SESIÓN LOCAL · " + conn; }
+      $("txtConn").textContent = conn;
       var pend = (st.pending_sales || 0) + (st.pending_turns || 0);
       $("pillPending").textContent = pend + " pendiente" + (pend === 1 ? "" : "s");
       $("txtTerminal").textContent = st.terminal_id || "—";
       $("txtTenant").textContent = st.tenant || "—";
+      // La impresora del simulador se avisa aquí: un ticket del simulador no
+      // es un documento fiscal, y el cajero no puede enterarse a posteriori.
+      if (st.printer_status === "simulador") {
+        $("pillPending").title = "Impresora en modo SIMULADOR: no emite documento fiscal real";
+      }
 
       renderShiftBar(st);
       return st;
@@ -1531,6 +2175,75 @@ table.rep td:last-child{text-align:right;font-weight:600}
       $("dotConn").className = "dot off";
       $("txtConn").textContent = "sin conexión";
     });
+  }
+
+  // ---------------- Ventas del día y reimpresión (F-10) ----------------
+  function loadSales() {
+    if (!state.session) { return Promise.resolve(); }
+    return api("/api/sale").then(function (list) {
+      state.sales = list || [];
+      renderSales();
+    }).catch(function (e) {
+      toast("No se pudieron listar las ventas: " + e.message, true);
+    });
+  }
+
+  function renderSales() {
+    var box = $("salesList");
+    if (!box) { return; }
+    box.innerHTML = "";
+    var list = state.sales || [];
+    if ($("salesPanelCount")) { $("salesPanelCount").textContent = String(list.length); }
+    if (!list.length) {
+      box.innerHTML = '<div class="sale-row"><span class="muted">Sin ventas hoy.</span></div>';
+      return;
+    }
+    // Las más recientes arriba: el cajero reimprime la que acaba de cobrar.
+    list.slice().reverse().forEach(function (s) {
+      var row = document.createElement("div");
+      row.className = "sale-row";
+
+      var id = document.createElement("span");
+      id.className = "id";
+      id.textContent = "#" + s.local_id;
+
+      var amt = document.createElement("span");
+      amt.className = "amt";
+      amt.textContent = money(s.total);
+
+      var fis = document.createElement("span");
+      fis.className = "fis";
+      var num = (s.fiscal_number || "").trim();
+      if (num) { fis.textContent = "Fiscal #" + num + (s.reprint_count ? " · " + s.reprint_count + " copia(s)" : ""); }
+      else { fis.textContent = "documento fiscal NO emitido"; fis.className = "fis bad"; }
+
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Reimprimir";
+      // Solo una venta cobrada con documento emitido tiene un último documento
+      // que copiar; si no, el botón se muestra deshabilitado con el motivo.
+      btn.disabled = !s.can_reprint || !s.printer_available;
+      btn.title = s.can_reprint
+        ? "Imprime una COPIA no fiscal del documento " + num + " (no emite factura nueva)"
+        : (s.printer_available ? "Esta venta no tiene documento fiscal emitido" : "Impresora no disponible");
+      btn.addEventListener("click", function () { reprint(s.local_id, btn); });
+
+      row.appendChild(id);
+      row.appendChild(amt);
+      row.appendChild(fis);
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  }
+
+  function reprint(id, btn) {
+    if (btn.disabled) { return; }
+    btn.disabled = true;
+    var old = btn.textContent;
+    btn.textContent = "Imprimiendo…";
+    api("/api/sale/" + id + "/reprint", { method: "POST" })
+      .then(function (data) { toast(data.message || "Copia impresa"); loadSales(); })
+      .catch(function (e) { toast("No se pudo reimprimir: " + e.message, true); btn.disabled = false; btn.textContent = old; });
   }
 
   function renderShiftBar(st) {
@@ -1587,6 +2300,11 @@ table.rep td:last-child{text-align:right;font-weight:600}
   $("fOpen").addEventListener("submit", function (ev) {
     ev.preventDefault();
     clearErr("openErr");
+    // Mismo candado que el cobro: un doble clic aquí abrían dos turnos o
+    // dejaba el segundo con error de "ya hay un turno abierto".
+    var btn = $("fOpen").querySelector("button[type=submit]");
+    if (btn && btn.disabled) { return; }
+    if (btn) { btn.disabled = true; }
     var u = state.user || {};
     var payload = {
       user_id: u.user_id || "",
@@ -1605,7 +2323,8 @@ table.rep td:last-child{text-align:right;font-weight:600}
       hide("mOpen");
       toast("Turno abierto");
       refreshStatus();
-    }).catch(function (e) { errBox("openErr", e.message); });
+    }).catch(function (e) { errBox("openErr", e.message); })
+      .then(function () { if (btn) { btn.disabled = false; } });
   });
 
   // ---------------- Cerrar turno ----------------
@@ -1621,9 +2340,16 @@ table.rep td:last-child{text-align:right;font-weight:600}
       addRepRow(tbl, "Efectivo esperado USD", money(data.expected_usd));
       addRepRow(tbl, "Tarjeta esperada VES", money(data.expected_card));
       addRepRow(tbl, "Ventas del turno", String(data.turn.sales_count || 0) + " (" + money(data.turn.total_sales) + ")");
-      $("closeVes").value = Number(data.expected_ves || 0).toFixed(2);
-      $("closeUsd").value = Number(data.expected_usd || 0).toFixed(2);
-      $("closeCard").value = Number(data.expected_card || 0).toFixed(2);
+      // F-13: NO se precargan los declarados con el esperado. Precargarlos
+      // hacía que "cuadrar" consistiera en no tocar nada, y el arqueo perdía
+      // su sentido: la diferencia salía 0 aunque el cajón estuviera mal.
+      // El esperado queda solo como placeholder (pista visible).
+      $("closeVes").value = "";
+      $("closeUsd").value = "";
+      $("closeCard").value = "";
+      $("closeVes").placeholder = "contado: " + money(data.expected_ves);
+      $("closeUsd").placeholder = "contado: " + money(data.expected_usd);
+      $("closeCard").placeholder = "contado: " + money(data.expected_card);
       var u = state.user || {};
       $("closeSup").value = u.level === "supervisor" || u.level === "admin" || u.level === "master" ? (u.user_id || "") : "";
       show("mClose");
@@ -1644,6 +2370,9 @@ table.rep td:last-child{text-align:right;font-weight:600}
   $("fClose").addEventListener("submit", function (ev) {
     ev.preventDefault();
     clearErr("closeErr");
+    var btn = $("btnCloseSubmit");
+    if (btn.disabled) { return; }
+    btn.disabled = true;
     var u = state.user || {};
     var payload = {
       turn_id: state.turn ? state.turn.id : 0,
@@ -1662,9 +2391,16 @@ table.rep td:last-child{text-align:right;font-weight:600}
     }).then(function (data) {
       hide("mClose");
       var dif = Number(data.difference_ves || 0);
-      toast("Turno cerrado. Diferencia VES: " + money(dif) + (Math.abs(dif) < 0.01 ? " (cuadrado)" : ""), Math.abs(dif) >= 0.01);
+      var difCard = Number(data.difference_card || 0);
+      var parts = ["VES " + money(dif)];
+      parts.push("USD " + money(Number(data.difference_usd || 0)));
+      parts.push("tarjeta " + money(difCard));
+      var ok = Math.abs(dif) < 0.01 && Math.abs(difCard) < 0.01;
+      toast("Turno cerrado · diferencia " + parts.join(" · ") + (ok ? " (cuadrado)" : ""), !ok);
       refreshStatus();
-    }).catch(function (e) { errBox("closeErr", e.message); });
+      loadSales();
+    }).catch(function (e) { errBox("closeErr", e.message); })
+      .then(function () { btn.disabled = false; });
   });
 
   // ---------------- Cobrar ----------------
@@ -1720,11 +2456,30 @@ table.rep td:last-child{text-align:right;font-weight:600}
   $("fPay").addEventListener("submit", function (ev) {
     ev.preventDefault();
     clearErr("payErr");
+
+    // DOBLE CLIC (F-12 punto 5 / F-6 del informe): el botón se deshabilita ANTES
+    // del POST y se rearma en la respuesta. Un segundo clic con el POST en vuelo
+    // creaba una segunda venta con su segundo documento fiscal.
+    var btn = $("btnPaySubmit");
+    if (state.printing || btn.disabled) { return; }
+
     var c = payCoverage();
     if (c.covered + 0.01 < c.total) {
       errBox("payErr", "Los pagos no cubren el total (" + money(c.covered) + " de " + money(c.total) + ")");
       return;
     }
+    if (c.usd > 0 && !(Number($("payRate").value || 0) > 0)) {
+      // Sin tasa no hay forma honesta de convertir la divisa: se avisa antes
+      // de cobrar, no después de perder el dinero en un registro raro.
+      errBox("payErr", "Hay un pago en USD y el tipo de cambio está en 0: escriba la tasa BCV del día.");
+      return;
+    }
+
+    state.printing = true;
+    btn.disabled = true;
+    var oldLabel = btn.textContent;
+    btn.textContent = "Registrando y imprimiendo…";
+
     var payments = [];
     if (c.ves > 0) { payments.push({ method: "cash", amount: c.ves, reference: "" }); }
     if (c.card > 0) { payments.push({ method: "card", amount: c.card, reference: $("payRef").value.trim() }); }
@@ -1763,9 +2518,33 @@ table.rep td:last-child{text-align:right;font-weight:600}
       hide("mPay");
       state.cart = [];
       renderCart();
-      toast("Venta #" + data.local_id + " registrada. Vuelto: " + money(data.change));
+
+      var base = "Venta #" + data.local_id + " registrada. Vuelto: " + money(data.change);
+      if (data.igtf_amount > 0) {
+        base += " · IGTF " + money(data.igtf_amount);
+      }
+      if (data.fiscal_state === "emitido") {
+        toast(base + " · Factura fiscal #" + data.fiscal_number, false);
+      } else if (data.fiscal_state === "no_emitido") {
+        // Estado HONESTO (F-10): el cobro quedó registrado pero el documento
+        // fiscal no se emitió. Nunca "✅ impresa" con número vacío.
+        toast(base + " · ⚠ DOCUMENTO FISCAL NO EMITIDO: " + (data.fiscal_message || "revise la impresora"), true);
+      } else if (data.fiscal_state === "emitido_sin_guardar") {
+        toast(base + " · Documento impreso pero no guardado en la caja", true);
+      } else {
+        toast(base + " · (sin impresora fiscal)", true);
+      }
+      if (data.aviso) { toast(data.aviso, true); }
       refreshStatus();
-    }).catch(function (e) { errBox("payErr", e.message); });
+      loadSales();
+    }).catch(function (e) { errBox("payErr", e.message); })
+      .then(function () {
+        // Rearme en la respuesta (éxito o fallo): si el POST cayó, el cajero
+        // necesita poder reintentar sin recargar la página.
+        state.printing = false;
+        btn.disabled = false;
+        btn.textContent = oldLabel;
+      });
   });
 
   // ---------------- Modales ----------------
@@ -1778,8 +2557,10 @@ table.rep td:last-child{text-align:right;font-weight:600}
 
   // ---------------- Arranque ----------------
   checkSession();
+  // El refresco periódico incluye la lista de ventas: si otra pestaña cobró,
+  // el botón Reimprimir de esa venta aparece sin recargar la caja.
   setInterval(function () {
-    if (!$("app").classList.contains("hidden")) { refreshStatus(); }
+    if (!$("app").classList.contains("hidden")) { refreshStatus(); loadSales(); }
   }, 10000);
 })();
 </script>

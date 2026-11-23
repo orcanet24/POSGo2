@@ -64,6 +64,11 @@ type Config struct {
 	MaxOfflineSales int    `json:"max_offline_sales"`
 	CashRegisterID  string `json:"cash_register_id"`
 
+	// IGTFRate es el porcentaje de retención por pagos en divisa, en decimal
+	// (0.03 = 3 %). Se configurable porque la alícuota la fija la SENIAT y
+	// puede cambiar sin recompilar la caja; el default es el 3 % vigente.
+	IGTFRate float64 `json:"igtf_rate"`
+
 	// EnvFile es el .env del que se leyó/escribió esta configuración. No se
 	// serializa: es una ruta local de la estación.
 	EnvFile string `json:"-"`
@@ -108,6 +113,11 @@ func (c *Config) SetDefaults() {
 	}
 	if c.MaxOfflineSales == 0 {
 		c.MaxOfflineSales = 1000
+	}
+	// El 0 no es un valor válido de alícuota: si nadie la configuró, la regla
+	// fiscal vigente (3 %) es el default.
+	if c.IGTFRate <= 0 {
+		c.IGTFRate = 0.03
 	}
 	// Los booleanos no distinguen "no puesto" de "false". El .env los fija
 	// explícitamente; el default operativo es permitir offline y no exigir
@@ -214,6 +224,16 @@ func (c *Config) overrideWithEnv() {
 	}
 	if v := os.Getenv("POS_CASH_REGISTER_ID"); v != "" {
 		c.CashRegisterID = v
+	}
+	// Alícuota IGTF: se acepta tanto en decimal (0.03) como en porcentaje
+	// (3), porque el técnico que lee la Gaceta escribe el número que ve.
+	if v := os.Getenv("POS_IGTF_RATE"); v != "" {
+		if r, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && r > 0 {
+			if r > 1 {
+				r = r / 100.0
+			}
+			c.IGTFRate = r
+		}
 	}
 }
 
@@ -520,6 +540,8 @@ POS_REQUEST_TIMEOUT=25
 # --- Operación ---
 POS_OFFLINE_ALLOWED=true
 POS_MAX_OFFLINE_SALES=1000
+# Retención IGTF sobre pagos en divisa: se acepta 0.03 o 3.
+POS_IGTF_RATE=0.03
 `
 	if err := os.WriteFile(envPath, []byte(template), 0o600); err != nil {
 		return fmt.Errorf("failed to write .env template: %w", err)

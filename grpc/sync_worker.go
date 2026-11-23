@@ -159,6 +159,16 @@ func (w *SyncWorker) Stop() {
 }
 
 func (w *SyncWorker) run() {
+	// Backfill de identidad (F-14) ANTES del primer ciclo y una sola vez por
+	// proceso: las ventas anteriores a esta reparación no tienen sale_uuid.
+	// Hacerlo aquí (y no en cada reintento) es lo que garantiza que el número
+	// que se envía al ERP sea siempre el mismo.
+	if n, err := w.db.EnsureSaleUUIDs(); err != nil {
+		log.Printf("SyncWorker: no se completó el backfill de sale_uuid: %v", err)
+	} else if n > 0 {
+		log.Printf("SyncWorker: %d venta(s) antigua(s) recibieron identificador persistente", n)
+	}
+
 	w.SyncNow()
 
 	w.mu.RLock()
@@ -326,6 +336,7 @@ func (w *SyncWorker) openPayload(t sqlite2.Turn) ShiftOpenData {
 	return ShiftOpenData{
 		TerminalID:     t.TerminalID,
 		LocalTurnID:    t.ID,
+		LocalTurnUUID:  t.LocalUUID,
 		BranchID:       w.branchID(t.BranchID),
 		UserID:         t.UserID,
 		UserName:       t.UserName,
@@ -347,6 +358,7 @@ func (w *SyncWorker) closePayload(t sqlite2.Turn) ShiftCloseData {
 	return ShiftCloseData{
 		TerminalID:     t.TerminalID,
 		LocalTurnID:    t.ID,
+		LocalTurnUUID:  t.LocalUUID,
 		BranchID:       w.branchID(t.BranchID),
 		UserID:         t.UserID,
 		UserName:       t.UserName,
@@ -356,10 +368,15 @@ func (w *SyncWorker) closePayload(t sqlite2.Turn) ShiftCloseData {
 		OpeningUSD:     t.InitialFundUSD,
 		DeclaredVES:    t.DeclaredCash,
 		DeclaredUSD:    t.DeclaredCashUSD,
+		DeclaredCard:   t.DeclaredCard,
 		SystemVES:      t.SystemCash,
 		SystemUSD:      t.SystemCashUSD,
+		SystemCard:     t.SystemCard,
 		DifferenceVES:  t.Difference,
 		DifferenceUSD:  t.DifferenceUSD,
+		// DifferenceCard (F-13): el central solo veía las diferencias de
+		// efectivo; la tarjeta cuadrada ahora viaja con ellas.
+		DifferenceCard: t.DifferenceCard,
 		TotalSales:     t.TotalSales,
 		TotalRefunds:   t.TotalRefunds,
 		SalesCount:     t.SalesCount,
@@ -461,16 +478,35 @@ func (w *SyncWorker) syncOneSale(client SyncClient, localID int64, branchID int)
 		terminalID = w.config.TerminalID
 	}
 
+	// IDENTIDAD IDEMPOTENTE (F-14). Se envía el ULID persistente de la venta,
+	// nunca "local-<autoincrement>": al restaurar o reinstalar la base el
+	// autoincrement vuelve a empezar y el ERP, que deduplica por
+	// (terminal_id, sale_local_id), respondía "already_exists" a una venta que
+	// jamás había facturado. EnsureSaleUUID asigna y PERSISTE el
+	// identificador de las ventas antiguas en la primera pasada, de modo que
+	// los reintentos sucesivos mandan siempre el mismo número.
+	saleUUID, err := w.db.EnsureSaleUUID(sale.LocalID)
+	if err != nil {
+		return fmt.Errorf("asegurando identificador de venta %d: %w", sale.LocalID, err)
+	}
+
 	saleData := SaleData{
 		TerminalID:   terminalID,
 		BranchID:     branchID,
-		SaleLocalID:  fmt.Sprintf("local-%d", sale.LocalID),
+		SaleLocalID:  saleUUID,
 		CustomerRIF:  sale.CustomerRIF,
 		CustomerName: sale.CustomerName,
 		Subtotal:     sale.Subtotal,
 		Total:        sale.Total,
 		Tax:          sale.Tax,
 		FiscalNumber: sale.FiscalNumber,
+		// DINERO REAL DE LA CAJA (F-12): la caja conoce la moneda, la tasa con
+		// la que cobró y el IGTF que retuvo. El ERP ya no fija 'VES'/1.0/0.0
+		// a ciegas.
+		Currency:     sale.Currency,
+		ExchangeRate: sale.ExchangeRate,
+		IgtfAmount:   sale.IGTFAmount,
+		CreatedAt:    sale.Timestamp.Format(time.RFC3339),
 	}
 
 	for _, item := range items {
@@ -482,11 +518,17 @@ func (w *SyncWorker) syncOneSale(client SyncClient, localID int64, branchID int)
 			TaxRate:     item.TaxRate,
 		})
 	}
+	// payments = desglose APLICADO (F-12/F-13). Sin él el arqueo central es
+	// imposible; el receptor del ERP lo espera con estos nombres exactos.
 	for _, payment := range payments {
 		saleData.Payments = append(saleData.Payments, SalePayment{
-			Method:    payment.Method,
-			Amount:    payment.Amount,
-			Reference: payment.Reference,
+			Method:       payment.Method,
+			Amount:       payment.Amount,
+			Reference:    payment.Reference,
+			ChangeAmount: payment.ChangeAmount,
+			Delivered:    payment.DeliveredAmount,
+			Currency:     payment.Currency,
+			ExchangeRate: payment.ExchangeRate,
 		})
 	}
 
@@ -603,9 +645,16 @@ func (w *SyncWorker) downloadInventory(client SyncClient) error {
 		return fmt.Errorf("descargando productos: %w", err)
 	}
 	now := time.Now()
+	// Tasa aprendida del catálogo (F-12): se cachea la última vista para que
+	// una venta en divisa cobrada sin red lleve la tasa que el central publicó,
+	// no un 1.0 inventado.
+	var learnedRate float64
 	for _, pd := range products {
 		if pd.Code == "" {
 			continue
+		}
+		if pd.ExchangeRate > 0 {
+			learnedRate = pd.ExchangeRate
 		}
 		p := sqlite2.Product{
 			Code:     pd.Code,
@@ -617,6 +666,13 @@ func (w *SyncWorker) downloadInventory(client SyncClient) error {
 		}
 		if err := w.db.UpsertProduct(p); err != nil {
 			log.Printf("SyncWorker: error guardando producto %s: %v", pd.Code, err)
+		}
+	}
+	if learnedRate > 0 {
+		if err := w.db.SetBCVRate(learnedRate); err != nil {
+			log.Printf("SyncWorker: tasa del catálogo no cacheada: %v", err)
+		} else {
+			log.Printf("SyncWorker: tasa BCV aprendida del catálogo: %.4f", learnedRate)
 		}
 	}
 	log.Printf("SyncWorker: %d productos descargados", len(products))

@@ -14,7 +14,9 @@ package grpc2
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +28,12 @@ import (
 	"time"
 )
 
-// AuthClient maneja la autenticación del POS contra el central.
+// AuthClient maneja la sesión del cajero contra el central.
+//
+// Puede estar en dos modos (F-11): remoto (token del ERP) o LOCAL (el token lo
+// inventó la caja porque el central no respondió). Los dos sostienen la misma
+// interfaz para el resto del terminal, pero el modo se expone en
+// IsOffline() para que la UI y los eventos digan la verdad.
 type AuthClient struct {
 	mu         sync.RWMutex
 	serverURL  string
@@ -44,6 +51,8 @@ type AuthClient struct {
 	level      string
 	branchID   int
 	branchName string
+	// local es el modo offline: el token es de la caja, no del central.
+	local bool
 }
 
 // NewAuthClient crea el cliente de autenticación.
@@ -135,6 +144,18 @@ func (a *AuthClient) do(ctx context.Context, method, path string, payload interf
 	return resp, nil
 }
 
+// ErrServidorNoDisponible significa que el central NO RESPONDIÓ (red caída,
+// timeout, DNS, 5xx): la credencial no se juzgó. Es la distinción que permite
+// el login offline (F-11): con el servidor ausente se puede validar contra lo
+// cacheado; con un 401 NO, porque allí el central sí dijo "esta clave está
+// mal" y contradecirlo abriría la caja a una contraseña cambiada.
+var ErrServidorNoDisponible = errors.New("el servidor ERPGo no respondió")
+
+// EsFalloDeServidor clasifica el error de un intento de autenticación.
+func EsFalloDeServidor(err error) bool {
+	return errors.Is(err, ErrServidorNoDisponible) || errors.Is(err, ErrTimeout)
+}
+
 // Login autentica un usuario contra el central.
 func (a *AuthClient) Login(username, password string) error {
 	a.mu.RLock()
@@ -153,7 +174,9 @@ func (a *AuthClient) Login(username, password string) error {
 
 	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/login", payload, nil)
 	if err != nil {
-		return fmt.Errorf("error conectando al servidor: %w", err)
+		// Envoltorio con el centinela: el llamador necesita saber si pudo
+		// juzgar la credencial o si simplemente no hay servidor.
+		return fmt.Errorf("%w: %v", ErrServidorNoDisponible, err)
 	}
 	defer drainBody(resp.Body)
 
@@ -166,7 +189,11 @@ func (a *AuthClient) Login(username, password string) error {
 	case http.StatusTooManyRequests:
 		return errors.New("demasiados intentos; espere unos minutos")
 	default:
+		// 5xx y compañía: el central está caído, no nos está rechazando.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if resp.StatusCode >= 500 {
+			return fmt.Errorf("%w (HTTP %d): %s", ErrServidorNoDisponible, resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
 		return fmt.Errorf("error del servidor (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
@@ -197,6 +224,9 @@ func (a *AuthClient) Login(username, password string) error {
 
 	a.mu.Lock()
 	a.token = result.Token
+	// Un login remoto exitente sale del modo local: si la caja estaba en
+	// sesión offline y ahora el central respondió, la sesión pasa a remota.
+	a.local = false
 	a.userID = decodeJSONNumber(result.UserID)
 	a.username = result.Username
 	a.fullname = fullname
@@ -216,12 +246,58 @@ func (a *AuthClient) Login(username, password string) error {
 	return nil
 }
 
+// StartLocalSession abre una sesión LOCAL cuando el central no respondió y la
+// credencial validó contra lo cacheado (F-11). El token es un opaco de la caja:
+// no autoriza nada contra el ERP, solo contra los endpoints locales, y la UI
+// lo muestra como sesión sin conexión.
+func (a *AuthClient) StartLocalSession(userID, username, fullname, level string, ttl time.Duration) (string, error) {
+	if username == "" {
+		return "", errors.New("no hay usuario para la sesión local")
+	}
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generando token local: %w", err)
+	}
+	token := "local-" + hex.EncodeToString(buf)
+
+	a.mu.Lock()
+	a.token = token
+	a.local = true
+	a.userID = userID
+	a.username = username
+	a.fullname = fullname
+	a.level = level
+	a.expiresAt = time.Now().Add(ttl)
+	a.mu.Unlock()
+	return token, nil
+}
+
+// IsOffline dice si la sesión vigente es local (el central no participó).
+func (a *AuthClient) IsOffline() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.local && a.token != "" && time.Now().Before(a.expiresAt)
+}
+
 // Logout cierra la sesión en el central.
 func (a *AuthClient) Logout() error {
 	a.mu.RLock()
 	token := a.token
+	local := a.local
 	a.mu.RUnlock()
 	if token == "" {
+		return nil
+	}
+	// Una sesión local no tiene nada que cerrar en el ERP: se borra aquí y
+	// ya. Intentar la llamada solo generaría un error falso en el log.
+	if local {
+		a.mu.Lock()
+		a.token = ""
+		a.local = false
+		a.mu.Unlock()
 		return nil
 	}
 
@@ -234,6 +310,7 @@ func (a *AuthClient) Logout() error {
 
 	a.mu.Lock()
 	a.token = ""
+	a.local = false
 	a.mu.Unlock()
 	return nil
 }
@@ -242,9 +319,15 @@ func (a *AuthClient) Logout() error {
 func (a *AuthClient) ValidateToken() error {
 	a.mu.RLock()
 	token := a.token
+	local := a.local
 	a.mu.RUnlock()
 	if token == "" {
 		return errors.New("no hay token")
+	}
+	if local {
+		// Una sesión local no existe en el central: validarlo contra él daría
+		// 401 y cerraría la caja. Se reporta como válida mientras no expire.
+		return nil
 	}
 
 	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/validate", nil,
@@ -260,6 +343,10 @@ func (a *AuthClient) ValidateToken() error {
 }
 
 // AutorizaSupervisor solicita autorización de supervisor para devoluciones.
+//
+// Distingue "el central no respondió" (ErrServidorNoDisponible) de "el central
+// dijo que no" (autorización denegada): el llamador offline solo puede usar lo
+// cacheado en el primer caso (F-11, punto 2).
 func (a *AuthClient) AutorizaSupervisor(barcode, username, password, authType, reason string) (map[string]interface{}, error) {
 	payload := map[string]interface{}{
 		"barcode":   barcode,
@@ -278,12 +365,15 @@ func (a *AuthClient) AutorizaSupervisor(barcode, username, password, authType, r
 
 	resp, err := a.do(context.Background(), http.MethodPost, "/api/pos/auth/supervisor", payload, headers)
 	if err != nil {
-		return nil, fmt.Errorf("error solicitando autorización: %w", err)
+		return nil, fmt.Errorf("%w: %v", ErrServidorNoDisponible, err)
 	}
 	defer drainBody(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if resp.StatusCode >= 500 {
+			return nil, fmt.Errorf("%w (HTTP %d): %s", ErrServidorNoDisponible, resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
 		return nil, fmt.Errorf("autorización denegada (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
@@ -309,6 +399,9 @@ func (a *AuthClient) IsAuthenticated() bool {
 }
 
 // GetUserInfo retorna la información del usuario autenticado.
+//
+// "offline" va siempre: la UI necesita distinguir "sesión validada por el
+// central" de "sesión local porque el central no respondió" (F-11).
 func (a *AuthClient) GetUserInfo() map[string]interface{} {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -319,5 +412,6 @@ func (a *AuthClient) GetUserInfo() map[string]interface{} {
 		"level":       a.level,
 		"branch_id":   a.branchID,
 		"branch_name": a.branchName,
+		"offline":     a.local,
 	}
 }

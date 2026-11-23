@@ -27,6 +27,12 @@ import (
 // ---------------------------------------------------------------------------
 
 // SaleData representa una venta terminada que hay que subir al central.
+//
+// Nombres JSON EXACTOS (F-12): currency, exchange_rate, igtf_amount y
+// payments son los que el receptor del ERP espera; el integrador los escribió
+// contra estos literales, así que renombrarlos rompe las cajas instaladas.
+// SaleLocalID lleva el ULID persistente de la venta (F-14), no el
+// autoincrement local.
 type SaleData struct {
 	TerminalID   string        `json:"terminal_id"`
 	BranchID     int           `json:"branch_id"`
@@ -39,6 +45,13 @@ type SaleData struct {
 	Total        float64       `json:"total"`
 	Tax          float64       `json:"tax"`
 	FiscalNumber string        `json:"fiscal_number"`
+	Currency     string        `json:"currency"`
+	ExchangeRate float64       `json:"exchange_rate"`
+	IgtfAmount   float64       `json:"igtf_amount"`
+	// CreatedAt es un extra aditivo: el ERP aún no lo lee, pero la caja ya
+	// envía la fecha LOCAL real de la venta, que es la que RRHH necesita para
+	// no reclasificarla al día siguiente.
+	CreatedAt string `json:"created_at"`
 }
 
 // SaleItem es una línea de la venta.
@@ -54,10 +67,18 @@ type SaleItem struct {
 }
 
 // SalePayment es un pago de la venta.
+//
+// Amount es lo APLICADO a la factura (no lo entregado): el ERP concilia
+// pagos contra el total, y mandar el cobro con vuelto inflaría lo cobrado
+// (F-13). El vuelto se conserva en ChangeAmount para el arqueo del central.
 type SalePayment struct {
-	Method    string  `json:"method"`
-	Amount    float64 `json:"amount"`
-	Reference string  `json:"reference"`
+	Method       string  `json:"method"`
+	Amount       float64 `json:"amount"`
+	Reference    string  `json:"reference"`
+	ChangeAmount float64 `json:"change_amount,omitempty"`
+	Delivered    float64 `json:"delivered_amount,omitempty"`
+	Currency     string  `json:"currency,omitempty"`
+	ExchangeRate float64 `json:"exchange_rate,omitempty"`
 }
 
 // CustomerData es un cliente del catálogo del ERP.
@@ -69,12 +90,18 @@ type CustomerData struct {
 }
 
 // ProductData es un producto del catálogo del ERP.
+//
+// ExchangeRate es opcional y aditivo: si el ERP manda la tasa BCV junto al
+// catálogo, la caja la cachea y cobra en divisa con la tasa que el central
+// publicó, no con la que el cajero recuerde (F-12). Si el campo no viene,
+// simplemente no se aprende nada y la venta queda marcada SIN-TASA.
 type ProductData struct {
-	Code    string  `json:"code"`
-	Name    string  `json:"name"`
-	Price   float64 `json:"price"`
-	TaxRate float64 `json:"tax_rate"`
-	Stock   float64 `json:"stock"`
+	Code         string  `json:"code"`
+	Name         string  `json:"name"`
+	Price        float64 `json:"price"`
+	TaxRate      float64 `json:"tax_rate"`
+	Stock        float64 `json:"stock"`
+	ExchangeRate float64 `json:"exchange_rate,omitempty"`
 }
 
 // SyncResponse es la respuesta de /api/pos/sync/sale.
@@ -110,9 +137,18 @@ type PingInfo struct {
 }
 
 // ShiftOpenData es la apertura de turno tal como quedó en SQLite, sin red.
+//
+// LocalTurnUUID (F-14): el turno ya nace con un identificador persistente en
+// la caja; se envía para que el central pueda deduplicar por una identidad que
+// sobrevive a restaurar la base. Se conserva además local_turn_id numérico:
+// el receptor vivo (interfaces/web/pos_shift_sync.go) lo declara int64 y lo
+// exige >0, y mandarle un string ahí rebotaría cada turno con un 400
+// permanente. Cuando el central migre su clave UNIQUE, local_turn_uuid es el
+// sucesor natural.
 type ShiftOpenData struct {
 	TerminalID     string  `json:"terminal_id"`
 	LocalTurnID    int64   `json:"local_turn_id"`
+	LocalTurnUUID  string  `json:"local_turn_uuid"`
 	BranchID       int     `json:"branch_id"`
 	UserID         string  `json:"user_id"`
 	UserName       string  `json:"user_name"`
@@ -126,9 +162,14 @@ type ShiftOpenData struct {
 }
 
 // ShiftCloseData es el cierre de turno calculado por la caja.
+//
+// DeclaredCard/DifferenceCard (F-13): el arqueo ahora también cuadra la
+// tarjeta, y esa diferencia tiene que llegar al central; sin ella el panel
+// solo veía las diferencias de efectivo.
 type ShiftCloseData struct {
 	TerminalID     string  `json:"terminal_id"`
 	LocalTurnID    int64   `json:"local_turn_id"`
+	LocalTurnUUID  string  `json:"local_turn_uuid"`
 	BranchID       int     `json:"branch_id"`
 	UserID         string  `json:"user_id"`
 	UserName       string  `json:"user_name"`
@@ -138,10 +179,13 @@ type ShiftCloseData struct {
 	OpeningUSD     float64 `json:"opening_usd"`
 	DeclaredVES    float64 `json:"declared_ves"`
 	DeclaredUSD    float64 `json:"declared_usd"`
+	DeclaredCard   float64 `json:"declared_card"`
 	SystemVES      float64 `json:"system_ves"`
 	SystemUSD      float64 `json:"system_usd"`
+	SystemCard     float64 `json:"system_card"`
 	DifferenceVES  float64 `json:"difference_ves"`
 	DifferenceUSD  float64 `json:"difference_usd"`
+	DifferenceCard float64 `json:"difference_card"`
 	TotalSales     float64 `json:"total_sales"`
 	TotalRefunds   float64 `json:"total_refunds"`
 	SalesCount     int     `json:"sales_count"`

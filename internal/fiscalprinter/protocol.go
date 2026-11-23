@@ -19,16 +19,17 @@ const (
 const (
 	CmdSubtotal       = "3"   // Imprimir subtotal
 	CmdSubtotalSilent = "4"   // Subtotal sin imprimir
+	CmdTotalTender    = "100" // Aplicar importe pagado (seguido de "BS%.2f")
 	CmdCloseTotalize  = "101" // Totalizar y cerrar
 	CmdOpenDrawer     = "0"   // Abrir gaveta
 )
 
 // Non-fiscal document commands
 const (
-	CmdOpenNonFiscal       = "80$"  // Abrir documento no fiscal
-	CmdPrintNonFiscalText  = "80!"  // Texto no fiscal
-	CmdPrintNonFiscalCnt   = "80*"  // Contenido no fiscal
-	CmdCloseNonFiscal      = "81"   // Cerrar no fiscal
+	CmdOpenNonFiscal      = "80$" // Abrir documento no fiscal
+	CmdPrintNonFiscalText = "80!" // Texto no fiscal
+	CmdPrintNonFiscalCnt  = "80*" // Contenido no fiscal
+	CmdCloseNonFiscal     = "81"  // Cerrar no fiscal
 )
 
 // Report commands
