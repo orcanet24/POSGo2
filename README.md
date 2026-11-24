@@ -9,9 +9,16 @@ Idioma: Español (Venezuela)
 
 ## Licencia
 
-El POS es **freeware**: gratuito para uso con ERPGo, no open source.
-El POS se integra con ERPGo vía gRPC. El SDK de addons **no** es para POS
-(exclusivo para el servidor central ERPGo).
+El POS es **software libre** bajo **GNU GPLv3**, igual que el servidor central
+[ERPGo](https://github.com/orcanet24/ERPGo): puedes usarlo, estudiarlo,
+modificarlo y redistribuirlo; si distribuyes el binario o un derivado, el código
+va contigo y bajo la misma licencia. Texto completo: [`LICENSE`](LICENSE).
+
+El POS se integra con ERPGo vía gRPC/HTTP y se comunica por una API documentada:
+es un programa distinto que habla con el servidor, no un añadido propietario. El
+SDK de addons sigue siendo exclusivo del servidor central ERPGo (con su propia
+licencia). Parte de **Venezuela Libre**: si te sirve, aporta; si necesitas
+instalación o desarrollo a medida, escríbenos (ver sección de contacto al final).
 
 ---
 
@@ -561,3 +568,17 @@ Ejemplo:
 - [Bitácora de desarrollo](docs/BITACORA.md) — Registro de cambios y decisiones
 - [Documentación ERPGo](../../../docs/) — Documentación del sistema central
 - [Módulos Futuros](../../../docs/MODULOS-FUTUROS.md) — Roadmap de funcionalidades POS
+
+---
+
+## 15. Contacto
+
+¿Instalación, capacitación o desarrollo a medida? Con gusto te atendemos:
+
+- **Marcos Espinoza** — representante de **Orcanet1724 C.A.**
+- Celular/WhatsApp: **0412-935-5997**
+- Correo: **orcanet1724@gmail.com**
+
+ERPGo y su POS son libres (GPLv3). Usado a diario en nuestros propios negocios
+—cárnicos, textil y servicios tecnológicos—: esa es la garantía de que el
+proyecto se mantiene, y al ser libre, cualquiera puede aportar.
