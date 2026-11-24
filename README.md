@@ -23,7 +23,7 @@ va contigo y bajo la misma licencia. Texto completo: [`LICENSE`](LICENSE).
 El POS se integra con ERPGo vía gRPC/HTTP y se comunica por una API documentada:
 es un programa distinto que habla con el servidor, no un añadido propietario. El
 SDK de addons sigue siendo exclusivo del servidor central ERPGo (con su propia
-licencia). Parte de **Venezuela Libre**: si te sirve, aporta; si necesitas
+licencia). **Soberanía tecnológica**: si te sirve, aporta; si necesitas
 instalación o desarrollo a medida, escríbenos (ver sección de contacto al final).
 
 ---
