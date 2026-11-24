@@ -1970,7 +1970,11 @@ table.rep td:last-child{text-align:right;font-weight:600}
     hide("login");
     show("app");
     var u = state.user || {};
-    $("txtUser").textContent = (u.fullname || u.username || "cajero") + (u.level ? " (" + u.level + ")" : "");
+    // El usuario del ERP llega con el nivel técnico del catálogo de roles
+    // ("employee" para el rol de caja). La UI habla de cajero, no de
+    // empleado: mismo nivel, nombre que el vendedor reconoce.
+    var nivelMostrado = u.level === "employee" ? "cajero" : (u.level || "");
+    $("txtUser").textContent = (u.fullname || u.username || "cajero") + (nivelMostrado ? " (" + nivelMostrado + ")" : "");
     loadProducts();
     refreshStatus();
     loadSales();
