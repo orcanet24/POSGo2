@@ -7,6 +7,12 @@ Idioma: Español (Venezuela)
 
 ---
 
+## Capturas
+
+| | |
+|---|---|
+| ![Caja en línea](docs/img/pos-venta.png)<br>**Caja en línea con el ERP** (catálogo, carrito e IVA) | ![Acceso](docs/img/pos-login.png)<br>**Acceso local** (funciona sin red con perfil cacheado) |
+
 ## Licencia
 
 El POS es **software libre** bajo **GNU GPLv3**, igual que el servidor central
