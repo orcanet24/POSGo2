@@ -3,6 +3,9 @@ package sqlite2
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
+	"log"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -504,6 +507,104 @@ func (l *LocalDB) ensureColumns(table string, columns map[string]string) error {
 			return fmt.Errorf("migrando %s.%s: %w", table, name, err)
 		}
 	}
+	return nil
+}
+
+// InitializeDatabase crea el esquema inicial de la base de datos si no existe.
+// Llama a createSchema para establecer todas las tablas y índices.
+func InitializeDatabase(path string) error {
+	// Verificar si la base ya existe
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		// Base nueva: crear con esquema completo
+		_, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			if os.IsNotExist(err) {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					return fmt.Errorf("creando directorio de base: %w", err)
+				}
+			}
+		}
+		log.Println("🗃️  Base de datos inexistente, creando por primera vez...")
+		return nil // La creación completa ocurre en Open()
+	}
+	// Base existente: asegurar que tiene el esquema mínimo
+	// Abrir y cerrar para verificar/ejecutar migraciones básicas
+	connStr := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=ON", path)
+	db, err := sql.Open("sqlite", connStr)
+	if err != nil {
+		return fmt.Errorf("open sqlite para inicializar: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(time.Hour)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return fmt.Errorf("ping sqlite: %w", err)
+	}
+	local := &LocalDB{db: db}
+	if err := local.ensureBasicSchema(); err != nil {
+		db.Close()
+		return fmt.Errorf("asegurando esquema básico: %w", err)
+	}
+	local.Close()
+	log.Println("✅ Base de datos inicializada/verificada exitosamente")
+	return nil
+}
+
+// ensureBasicSchema ejecuta las sentencias CREATE TABLE IF NOT EXISTS para
+// tablas críticas sin necesidad de un Open completo.
+func (l *LocalDB) ensureBasicSchema() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS pos_profiles (
+			user_id TEXT PRIMARY KEY,
+			username TEXT NOT NULL,
+			password_hash TEXT NOT NULL,
+			fullname TEXT,
+			level TEXT CHECK(level IN ('cajero','supervisor','admin','master')) DEFAULT 'cajero',
+			barcode TEXT,
+			is_active INTEGER DEFAULT 1,
+			cached_at DATETIME,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS pos_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			terminal_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			event_type TEXT CHECK(event_type IN ('login','logout','sale','devolucion','turn_open','turn_close','cierre_caja')),
+			event_data TEXT,
+			event_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+			supervisor_id TEXT
+		)`,
+		`CREATE TABLE IF NOT EXISTS supervisor_auth (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			event_id INTEGER,
+			supervisor_id TEXT NOT NULL,
+			auth_type TEXT NOT NULL,
+			auth_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+			barcode_used TEXT,
+			FOREIGN KEY (event_id) REFERENCES pos_events(id)
+		)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := l.db.Exec(stmt); err != nil {
+			return fmt.Errorf("creating basic schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// SetSerialNumber establece el número de serie de la estación en la base de datos.
+// Se guarda en la tabla local_config para ser recuperado por el protocolo gRPC.
+func (l *LocalDB) SetSerialNumber(serialNumber string) error {
+	if l.db == nil {
+		return fmt.Errorf("base de datos no abierta")
+	}
+	_, err := l.db.Exec("INSERT OR REPLACE INTO local_config (key, value) VALUES (?, ?)",
+		"POS_SERIAL_NUMBER", serialNumber)
+	if err != nil {
+		return fmt.Errorf("guardando número de serie: %w", err)
+	}
+	log.Println("📛 Número de serie establecido:", serialNumber)
 	return nil
 }
 

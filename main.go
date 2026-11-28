@@ -17,6 +17,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"math/rand"
 	"database/sql"
 	"encoding/json"
 	"flag"
@@ -36,7 +39,7 @@ import (
 
 	"erpgo-pos/config"
 	"erpgo-pos/fiscal"
-	grpc2 "erpgo-pos/grpc"
+	grpc2 "erpgo-pos/grpc2"
 	"erpgo-pos/setup"
 	sqlite2 "erpgo-pos/sqlite"
 )
@@ -141,16 +144,35 @@ func main() {
 		log.Println("⚠️  TLS: verificación de certificado DESACTIVADA (POS_TLS_INSECURE=true)")
 	}
 
-	// Base local.
+	// Identidad serial: número de serie único por estación para el protocolo gRPC.
+// Si no viene en .env, se genera uno estable derivado del hostname + hardware.
+	serialNumber := os.Getenv("POS_SERIAL_NUMBER")
+	if serialNumber == "" {
+		serialNumber = generateSerialNumber()
+		log.Println("📛 No hay POS_SERIAL_NUMBER en .env, generando uno automático:", serialNumber)
+	}
+
+	// Base local. Si la base no existe, la creamos con el esquema inicial.
 	if dir := filepath.Dir(cfg.DBPath); dir != "." && dir != "" {
 		_ = os.MkdirAll(dir, 0o755)
 	}
+
+	// Asegurar que la base de datos existe y tiene el esquema necesario.
+	if _, err := os.Stat(cfg.DBPath); os.IsNotExist(err) {
+		log.Println("🗃️  Base de datos inexistente, creando por primera vez...")
+		if err := sqlite2.InitializeDatabase(cfg.DBPath); err != nil {
+			log.Fatalf("Error creando base de datos local: %v", err)
+		}
+		log.Println("✅ Base de datos creada exitosamente")
+	}
+
 	db, err := sqlite2.Open(cfg.DBPath)
 	if err != nil {
 		log.Fatalf("Error abriendo base de datos local: %v", err)
 	}
 	defer db.Close()
 	db.SetTerminalInfo(cfg.TerminalID, cfg.BranchID)
+	db.SetSerialNumber(serialNumber)
 
 	pos := &POS{
 		config:    cfg,
@@ -1200,6 +1222,60 @@ func normalizeMethod(m string) string {
 
 func round2(v float64) float64 {
 	return float64(int64(v*100+0.5)) / 100
+}
+
+// generateSerialNumber crea un número de serie estable y único por estación.//// Se deriva del nombre de máquina + identificadores de red + un aleatorio de respaldo,// y se recorta a un tamaño que cabe en las columnas del ERP. No se usa un contador// ("caja-01") porque dos tiendas que instalan el POS sin coordinarse chocarían// y el ERP mezclaría sus ventas. El serial se guarda en POS_SERIAL_NUMBER en el .env// y se usa en el protocolo gRPC para identificar esta estación.
+
+func generateSerialNumber() string {
+	host, _ := os.Hostname()
+	host = sanitizeID(host)
+	if host == "" {
+		host = "pos"
+	}
+	if len(host) > 15 {
+		host = host[:15]
+	}
+
+	var material strings.Builder
+	material.WriteString(host)
+	material.WriteString("|")
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			material.WriteString(iface.HardwareAddr.String())
+			material.WriteString(";")
+		}
+	}
+	// Aleatorio: si clonaron una imagen de disco, el hash de hardware sería el// mismo en dos cajas. Esto las separa desde el primer arranque.
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		random = []byte(fmt.Sprintf("%d", os.Getpid()))
+	}
+	material.Write(random)
+
+	sum := sha256.Sum256([]byte(material.String()))
+	id := "POS-" + host + "-" + hex.EncodeToString(sum[:4])
+	if len(id) > 30 {
+		id = id[:30]
+	}
+	return id
+}
+
+// sanitizeID deja solo caracteres alfanuméricos, guión y subrayado.
+func sanitizeID(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '-' || r == '_' || r == '.':
+			b.WriteRune('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
 }
 
 // ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@ import (
 
 	"erpgo-pos/config"
 	"erpgo-pos/fiscal"
-	grpc2 "erpgo-pos/grpc"
+	grpc2 "erpgo-pos/grpc2"
 	sqlite2 "erpgo-pos/sqlite"
 )
 
