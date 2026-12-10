@@ -11,6 +11,7 @@
 package grpc2
 
 import (
+	"database/sql"
 	"fmt"
 	"log"
 	"sync"
@@ -663,6 +664,9 @@ func (w *SyncWorker) downloadInventory(client SyncClient) error {
 			TaxRate:  pd.TaxRate,
 			Stock:    pd.Stock,
 			LastSync: &now,
+		}
+		if pd.ImageURL != "" {
+			p.ImageURL = sql.NullString{String: pd.ImageURL, Valid: true}
 		}
 		if err := w.db.UpsertProduct(p); err != nil {
 			log.Printf("SyncWorker: error guardando producto %s: %v", pd.Code, err)

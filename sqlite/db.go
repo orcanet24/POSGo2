@@ -93,6 +93,7 @@ func (l *LocalDB) createSchema() error {
 			stock REAL NOT NULL DEFAULT 0,
 			category TEXT,
 			barcode TEXT,
+			image_url TEXT,
 			last_sync DATETIME
 		)`,
 
@@ -419,6 +420,12 @@ func (l *LocalDB) createSchema() error {
 
 	if err := l.ensureColumns("pos_profiles", map[string]string{
 		"cached_at": "DATETIME",
+	}); err != nil {
+		return err
+	}
+
+	if err := l.ensureColumns("products", map[string]string{
+		"image_url": "TEXT DEFAULT ''",
 	}); err != nil {
 		return err
 	}

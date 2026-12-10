@@ -102,6 +102,7 @@ type ProductData struct {
 	TaxRate      float64 `json:"tax_rate"`
 	Stock        float64 `json:"stock"`
 	ExchangeRate float64 `json:"exchange_rate,omitempty"`
+	ImageURL     string  `json:"image_url,omitempty"`
 }
 
 // SyncResponse es la respuesta de /api/pos/sync/sale.

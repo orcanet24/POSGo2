@@ -664,6 +664,7 @@ type productDTO struct {
 	Stock    float64 `json:"stock"`
 	Category string  `json:"category,omitempty"`
 	Barcode  string  `json:"barcode,omitempty"`
+	ImageURL string  `json:"image_url,omitempty"`
 }
 
 func toProductDTO(p sqlite2.Product) productDTO {
@@ -675,6 +676,7 @@ func toProductDTO(p sqlite2.Product) productDTO {
 		Stock:    p.Stock,
 		Category: p.Category.String,
 		Barcode:  p.Barcode.String,
+		ImageURL: p.ImageURL.String,
 	}
 }
 
@@ -1213,8 +1215,14 @@ func normalizeMethod(m string) string {
 		return "cash"
 	case "cash_usd", "efectivo_usd", "usd", "divisa":
 		return "cash_usd"
-	case "card", "tarjeta", "debito", "credito", "tdd", "tcc", "pago_movil", "transferencia":
+	case "card", "tarjeta", "debito", "credito", "tdd", "tcc":
 		return "card"
+	case "transfer", "transferencia":
+		return "transfer"
+	case "movil", "pago_movil", "pago movil":
+		return "movil"
+	case "zelle":
+		return "zelle"
 	default:
 		return strings.ToLower(strings.TrimSpace(m))
 	}
@@ -1543,6 +1551,7 @@ func (p *POS) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	syncStatus := p.sync.GetStatus()
+	bcvRate, _ := p.db.BCVRate()
 	writeJSON(w, map[string]interface{}{
 		"terminal_id":     p.config.TerminalID,
 		"tenant":          p.config.Tenant,
@@ -1564,6 +1573,7 @@ func (p *POS) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"offline_session": p.auth.IsOffline(),
 		"local_sessions":  p.sessions.ActiveCount(),
 		"igtf_rate":       p.config.IGTFRate,
+		"exchange_rate":   bcvRate,
 		"log_path":        p.config.LogPath,
 	})
 }
@@ -1756,6 +1766,7 @@ header{display:flex;align-items:center;justify-content:space-between;padding:10p
 .card .nm{font-weight:600;font-size:13px;margin-bottom:3px}
 .card .cd{font-size:11px;color:var(--muted);margin-bottom:6px}
 .card .pr{font-size:16px;font-weight:700;color:var(--ok)}
+.card .pimg{width:100%;height:80px;object-fit:cover;border-radius:6px;margin-bottom:8px;background:var(--bg)}
 .empty{text-align:center;padding:50px 20px;color:var(--muted)}
 .cart-head{padding:14px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;font-weight:600}
 .cart-items{flex:1;overflow-y:auto;padding:8px 16px}
@@ -1920,18 +1931,14 @@ table.rep td:last-child{text-align:right;font-weight:600}
   </form>
 </div>
 
-<!-- Modal: cobrar -->
+<!-- Modal: cobrar (multi-pago) -->
 <div class="modal hidden" id="mPay">
-  <form class="modal-box" id="fPay">
+  <form class="modal-box" id="fPay" style="max-width:520px">
     <h2>Cobrar</h2>
-    <p class="hint">Total a cobrar: <b id="payTotal">0,00</b> VES</p>
-    <div class="field"><label>Tipo de cambio (VES por USD)</label><input id="payRate" type="number" step="0.01" min="0" value="0"></div>
-    <div class="row">
-      <div class="field"><label>Efectivo VES</label><input id="payVes" type="number" step="0.01" min="0" value="0"></div>
-      <div class="field"><label>Efectivo USD</label><input id="payUsd" type="number" step="0.01" min="0" value="0"></div>
-    </div>
-    <div class="field"><label>Tarjeta / transferencia (VES)</label><input id="payCard" type="number" step="0.01" min="0" value="0"></div>
-    <div class="field"><label>Referencia (opcional)</label><input id="payRef" placeholder="punto, transferencia…"></div>
+    <p class="hint">Total: <b id="payTotal">0,00</b> VES &nbsp;|&nbsp; Falta: <b id="payRemaining">0,00</b> VES</p>
+    <div class="field"><label>Tasa BCV (VES por USD)</label><input id="payRate" type="number" step="0.01" min="0" value="0"></div>
+    <div id="payLines"></div>
+    <button type="button" class="btn btn-ghost" id="btnAddPay" style="width:100%;margin:8px 0">+ Agregar pago</button>
     <table class="rep" id="paySummary"></table>
     <div class="error hidden" id="payErr"></div>
     <div class="actions">
@@ -2119,12 +2126,20 @@ table.rep td:last-child{text-align:right;font-weight:600}
     state.products.forEach(function (p) {
       var card = document.createElement("div");
       card.className = "card";
+      if (p.image_url) {
+        var img = document.createElement("img");
+        img.className = "pimg";
+        img.src = p.image_url;
+        img.alt = p.name;
+        img.loading = "lazy";
+        card.appendChild(img);
+      }
       var nm = document.createElement("div");
       nm.className = "nm";
       nm.textContent = p.name;
       var cd = document.createElement("div");
       cd.className = "cd";
-      cd.textContent = p.code + (p.barcode ? " · " + p.barcode : "");
+      cd.textContent = p.code + (p.barcode ? " \u00b7 " + p.barcode : "");
       var pr = document.createElement("div");
       pr.className = "pr";
       pr.textContent = money(p.price) + " VES";
@@ -2483,63 +2498,124 @@ table.rep td:last-child{text-align:right;font-weight:600}
       .then(function () { btn.disabled = false; });
   });
 
-  // ---------------- Cobrar ----------------
-  $("btnPay").addEventListener("click", function () {
-    clearErr("payErr");
+  // ---------------- Cobrar (multi-pago) ----------------
+  var payMethods = [
+    { value: "cash",      label: "Efectivo VES" },
+    { value: "cash_usd",  label: "Efectivo USD" },
+    { value: "card",      label: "Tarjeta" },
+    { value: "transfer",  label: "Transferencia" },
+    { value: "movil",     label: "Pago Móvil" },
+    { value: "zelle",     label: "Zelle" }
+  ];
+  var paySeq = 0;
+
+  function getPayTotal() {
     var total = 0;
     state.cart.forEach(function (l) {
       total += l.price * l.qty * (1 + (l.tax || 0) / 100);
     });
-    $("payTotal").textContent = money(total);
-    $("payVes").value = total.toFixed(2);
-    $("payUsd").value = "0";
-    $("payCard").value = "0";
-    $("payRef").value = "";
+    return total;
+  }
+
+  function addPayLine(method, amount) {
+    paySeq++;
+    var id = "pl_" + paySeq;
+    var container = $("payLines");
+    var div = document.createElement("div");
+    div.id = id;
+    div.className = "row";
+    div.style.alignItems = "flex-end";
+    div.style.marginBottom = "4px";
+    var opts = "";
+    payMethods.forEach(function (m) {
+      var sel = m.value === method ? " selected" : "";
+      opts += '<option value="' + m.value + '"' + sel + '>' + m.label + '</option>';
+    });
+    div.innerHTML =
+      '<div class="field" style="flex:2"><label>Método</label><select class="pay-method">' + opts + '</select></div>' +
+      '<div class="field" style="flex:2"><label>Monto</label><input type="number" step="0.01" min="0" class="pay-amount" value="' + (amount || "") + '"></div>' +
+      '<div class="field" style="flex:2"><label>Referencia</label><input class="pay-ref" placeholder="opcional"></div>' +
+      '<div style="flex:0;padding-bottom:4px"><button type="button" class="btn btn-ghost pay-remove" title="Quitar" style="padding:4px 10px;color:#f88">✕</button></div>';
+    container.appendChild(div);
+    div.querySelector(".pay-remove").addEventListener("click", function () {
+      div.remove();
+      updatePaySummary();
+    });
+    div.querySelectorAll("input,select").forEach(function (el) {
+      el.addEventListener("input", updatePaySummary);
+    });
     updatePaySummary();
-    show("mPay");
-  });
+  }
+
+  function collectPayLines() {
+    var lines = [];
+    $("payLines").querySelectorAll("[id^='pl_']").forEach(function (div) {
+      var method = div.querySelector(".pay-method").value;
+      var amount = Number(div.querySelector(".pay-amount").value || 0);
+      var ref = div.querySelector(".pay-ref").value.trim();
+      if (amount > 0) {
+        lines.push({ method: method, amount: amount, reference: ref });
+      }
+    });
+    return lines;
+  }
 
   function payCoverage() {
-    var total = 0;
-    state.cart.forEach(function (l) {
-      total += l.price * l.qty * (1 + (l.tax || 0) / 100);
-    });
+    var total = getPayTotal();
     var rate = Number($("payRate").value || 0);
-    var ves = Number($("payVes").value || 0);
-    var usd = Number($("payUsd").value || 0);
-    var card = Number($("payCard").value || 0);
-    var covered = ves + card + (usd * rate);
-    return { total: total, rate: rate, ves: ves, usd: usd, card: card, covered: covered };
+    var lines = collectPayLines();
+    var covered = 0;
+    lines.forEach(function (l) {
+      if (l.method === "cash_usd") {
+        covered += l.amount * rate;
+      } else {
+        covered += l.amount;
+      }
+    });
+    return { total: total, rate: rate, covered: covered, lines: lines };
   }
 
   function updatePaySummary() {
     var c = payCoverage();
+    var diff = c.covered - c.total;
+    $("payRemaining").textContent = money(diff >= 0 ? 0 : Math.abs(diff));
+    $("payRemaining").style.color = diff >= 0 ? "#4a4" : "#f88";
     var tbl = $("paySummary");
     tbl.innerHTML = "";
-    addRepRow(tbl, "Cubierto", money(c.covered));
-    var diff = c.covered - c.total;
+    addRepRow(tbl, "Total", money(c.total) + " VES");
+    addRepRow(tbl, "Cubierto", money(c.covered) + " VES");
     var tr = document.createElement("tr");
     var td1 = document.createElement("td");
     td1.textContent = diff >= 0 ? "Vuelto" : "Falta";
     var td2 = document.createElement("td");
-    td2.className = "dif" + (diff >= -0.009 ? " ok" : "");
-    td2.textContent = money(Math.abs(diff));
+    td2.className = "dif" + (diff >= -0.01 ? " ok" : "");
+    td2.textContent = money(Math.abs(diff)) + " VES";
     tr.appendChild(td1);
     tr.appendChild(td2);
     tbl.appendChild(tr);
   }
 
-  ["payVes", "payUsd", "payCard", "payRate"].forEach(function (id) {
-    $(id).addEventListener("input", updatePaySummary);
+  $("btnPay").addEventListener("click", function () {
+    clearErr("payErr");
+    var total = getPayTotal();
+    $("payTotal").textContent = money(total);
+    $("payRate").value = (state.status && state.status.exchange_rate > 0) ? state.status.exchange_rate : "0";
+    $("payLines").innerHTML = "";
+    addPayLine("cash", total);
+    updatePaySummary();
+    show("mPay");
   });
+
+  $("btnAddPay").addEventListener("click", function () {
+    addPayLine("card", "");
+  });
+
+  $("payRate").addEventListener("input", updatePaySummary);
 
   $("fPay").addEventListener("submit", function (ev) {
     ev.preventDefault();
     clearErr("payErr");
 
-    // DOBLE CLIC (F-12 punto 5 / F-6 del informe): el botón se deshabilita ANTES
-    // del POST y se rearma en la respuesta. Un segundo clic con el POST en vuelo
-    // creaba una segunda venta con su segundo documento fiscal.
     var btn = $("btnPaySubmit");
     if (state.printing || btn.disabled) { return; }
 
@@ -2548,9 +2624,8 @@ table.rep td:last-child{text-align:right;font-weight:600}
       errBox("payErr", "Los pagos no cubren el total (" + money(c.covered) + " de " + money(c.total) + ")");
       return;
     }
-    if (c.usd > 0 && !(Number($("payRate").value || 0) > 0)) {
-      // Sin tasa no hay forma honesta de convertir la divisa: se avisa antes
-      // de cobrar, no después de perder el dinero en un registro raro.
+    var hasUSD = c.lines.some(function (l) { return l.method === "cash_usd"; });
+    if (hasUSD && !(Number($("payRate").value || 0) > 0)) {
       errBox("payErr", "Hay un pago en USD y el tipo de cambio está en 0: escriba la tasa BCV del día.");
       return;
     }
@@ -2560,17 +2635,13 @@ table.rep td:last-child{text-align:right;font-weight:600}
     var oldLabel = btn.textContent;
     btn.textContent = "Registrando y imprimiendo…";
 
-    var payments = [];
-    if (c.ves > 0) { payments.push({ method: "cash", amount: c.ves, reference: "" }); }
-    if (c.card > 0) { payments.push({ method: "card", amount: c.card, reference: $("payRef").value.trim() }); }
-    if (c.usd > 0) {
-      payments.push({
-        method: "cash_usd",
-        amount: c.usd,
-        ves_amount: c.rate > 0 ? c.usd * c.rate : 0,
-        reference: "rate=" + c.rate
-      });
-    }
+    var payments = c.lines.map(function (l) {
+      var p = { method: l.method, amount: l.amount, reference: l.reference };
+      if (l.method === "cash_usd") {
+        p.ves_amount = c.rate > 0 ? l.amount * c.rate : 0;
+      }
+      return p;
+    });
     if (!payments.length) {
       payments.push({ method: "cash", amount: c.total, reference: "" });
     }
@@ -2606,8 +2677,6 @@ table.rep td:last-child{text-align:right;font-weight:600}
       if (data.fiscal_state === "emitido") {
         toast(base + " · Factura fiscal #" + data.fiscal_number, false);
       } else if (data.fiscal_state === "no_emitido") {
-        // Estado HONESTO (F-10): el cobro quedó registrado pero el documento
-        // fiscal no se emitió. Nunca "✅ impresa" con número vacío.
         toast(base + " · ⚠ DOCUMENTO FISCAL NO EMITIDO: " + (data.fiscal_message || "revise la impresora"), true);
       } else if (data.fiscal_state === "emitido_sin_guardar") {
         toast(base + " · Documento impreso pero no guardado en la caja", true);
@@ -2619,8 +2688,6 @@ table.rep td:last-child{text-align:right;font-weight:600}
       loadSales();
     }).catch(function (e) { errBox("payErr", e.message); })
       .then(function () {
-        // Rearme en la respuesta (éxito o fallo): si el POST cayó, el cajero
-        // necesita poder reintentar sin recargar la página.
         state.printing = false;
         btn.disabled = false;
         btn.textContent = oldLabel;

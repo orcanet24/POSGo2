@@ -19,6 +19,7 @@ type Product struct {
 	Stock    float64        `json:"stock"`
 	Category sql.NullString `json:"category"`
 	Barcode  sql.NullString `json:"barcode"`
+	ImageURL sql.NullString `json:"image_url"`
 	LastSync *time.Time     `json:"last_sync"`
 }
 
@@ -228,7 +229,7 @@ func (l *LocalDB) SearchProducts(query string) ([]Product, error) {
 
 	search := "%" + query + "%"
 	rows, err := l.db.QueryContext(ctx,
-		`SELECT code, name, price, tax_rate, stock, category, barcode, last_sync
+		`SELECT code, name, price, tax_rate, stock, category, barcode, image_url, last_sync
 		 FROM products
 		 WHERE code LIKE ? OR name LIKE ? OR barcode LIKE ?
 		 ORDER BY name LIMIT 100`,
@@ -243,12 +244,13 @@ func (l *LocalDB) SearchProducts(query string) ([]Product, error) {
 	for rows.Next() {
 		var p Product
 		var lastSync sql.NullTime
-		var category, barcode sql.NullString
-		if err := rows.Scan(&p.Code, &p.Name, &p.Price, &p.TaxRate, &p.Stock, &category, &barcode, &lastSync); err != nil {
+		var category, barcode, imageURL sql.NullString
+		if err := rows.Scan(&p.Code, &p.Name, &p.Price, &p.TaxRate, &p.Stock, &category, &barcode, &imageURL, &lastSync); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
 		}
 		p.Category = category
 		p.Barcode = barcode
+		p.ImageURL = imageURL
 		if lastSync.Valid {
 			p.LastSync = &lastSync.Time
 		}
@@ -283,8 +285,8 @@ func (l *LocalDB) UpsertProduct(p Product) error {
 	defer cancel()
 
 	_, err := l.db.ExecContext(ctx,
-		`INSERT INTO products (code, name, price, tax_rate, stock, category, barcode, last_sync)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO products (code, name, price, tax_rate, stock, category, barcode, image_url, last_sync)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(code) DO UPDATE SET
 		   name = excluded.name,
 		   price = excluded.price,
@@ -292,8 +294,9 @@ func (l *LocalDB) UpsertProduct(p Product) error {
 		   stock = excluded.stock,
 		   category = excluded.category,
 		   barcode = excluded.barcode,
+		   image_url = excluded.image_url,
 		   last_sync = excluded.last_sync`,
-		p.Code, p.Name, p.Price, p.TaxRate, p.Stock, p.Category, p.Barcode, p.LastSync,
+		p.Code, p.Name, p.Price, p.TaxRate, p.Stock, p.Category, p.Barcode, p.ImageURL, p.LastSync,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert product: %w", err)
@@ -307,7 +310,7 @@ func (l *LocalDB) GetAllProducts() ([]Product, error) {
 	defer cancel()
 
 	rows, err := l.db.QueryContext(ctx,
-		`SELECT code, name, price, tax_rate, stock, category, barcode, last_sync
+		`SELECT code, name, price, tax_rate, stock, category, barcode, image_url, last_sync
 		 FROM products ORDER BY name`,
 	)
 	if err != nil {
@@ -319,12 +322,13 @@ func (l *LocalDB) GetAllProducts() ([]Product, error) {
 	for rows.Next() {
 		var p Product
 		var lastSync sql.NullTime
-		var category, barcode sql.NullString
-		if err := rows.Scan(&p.Code, &p.Name, &p.Price, &p.TaxRate, &p.Stock, &category, &barcode, &lastSync); err != nil {
+		var category, barcode, imageURL sql.NullString
+		if err := rows.Scan(&p.Code, &p.Name, &p.Price, &p.TaxRate, &p.Stock, &category, &barcode, &imageURL, &lastSync); err != nil {
 			return nil, fmt.Errorf("scan product: %w", err)
 		}
 		p.Category = category
 		p.Barcode = barcode
+		p.ImageURL = imageURL
 		if lastSync.Valid {
 			p.LastSync = &lastSync.Time
 		}
