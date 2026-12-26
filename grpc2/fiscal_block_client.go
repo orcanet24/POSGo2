@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -109,6 +110,22 @@ func (f *FiscalBlockClient) ReserveBlock(branchID int, series string, blockSize 
 
 	respBody, _ := io.ReadAll(resp.Body)
 
+	if resp.StatusCode != http.StatusOK {
+		var errResp struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		_ = json.Unmarshal(respBody, &errResp)
+		msg := errResp.Error
+		if msg == "" {
+			msg = errResp.Message
+		}
+		if msg == "" {
+			msg = string(respBody)
+		}
+		return nil, fmt.Errorf("reserving block: servidor respondió %d: %s", resp.StatusCode, msg)
+	}
+
 	var result ReserveBlockResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("parsing response: %w", err)
@@ -152,6 +169,22 @@ func (f *FiscalBlockClient) ConsumeNumber(blockID, saleLocalID int64) (*ConsumeN
 
 	respBody, _ := io.ReadAll(resp.Body)
 
+	if resp.StatusCode != http.StatusOK {
+		var errResp struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		_ = json.Unmarshal(respBody, &errResp)
+		msg := errResp.Error
+		if msg == "" {
+			msg = errResp.Message
+		}
+		if msg == "" {
+			msg = string(respBody)
+		}
+		return nil, fmt.Errorf("consuming number: servidor respondió %d: %s", resp.StatusCode, msg)
+	}
+
 	var result ConsumeNumberResponse
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("parsing response: %w", err)
@@ -170,7 +203,7 @@ func (f *FiscalBlockClient) GetBlockStatus() (map[string]interface{}, error) {
 		return nil, fmt.Errorf("server URL not configured")
 	}
 
-	url := fmt.Sprintf("%s/api/pos/fiscal-block/status?terminal_id=%s", f.serverURL, f.terminalID)
+	url := fmt.Sprintf("%s/api/pos/fiscal-block/status?terminal_id=%s", f.serverURL, url.QueryEscape(f.terminalID))
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
