@@ -41,7 +41,7 @@ El módulo **POS** (Point of Sale / Punto de Venta) es un terminal de venta dise
 - **Multi-método de pago**: Efectivo, tarjeta, cheque, crédito, transferencia
 - **Asistente IA integrado**: Sugerencias de productos, descuentos, devoluciones y asistencia operativa
 - **Cola de sincronización con reintentos**: Backoff exponencial, prioridades, idempotencia por clave única
-- **Autenticación por API key**: Cada terminal se registra con credenciales únicas emitidas desde el panel de administración
+- **Autenticación por API key**: Cada terminal se registra con una key única emitida desde ERPGo2 (**Configuración → Conectar cajas**, `/pos/connect`), ligada a su `terminal_id`
 
 ---
 
@@ -138,37 +138,38 @@ POS/
 - **Impresora fiscal** compatible (Epson TM-2000/3000, Hasar, Bixolon, TFHKA)
 - **Puerto serie** (RS-232) o adaptador USB-serie
 - **Acceso al servidor ERPGo** central (para sincronización)
-- **API key** emitida desde el panel de administración del servidor central
+- **API key** emitida desde ERPGo2 en **Configuración → Conectar cajas** (`/pos/connect`), con usuario maestro
 
 ### 4.2 Compilación
 
 ```bash
-cd C:/Proyectos/GO/ERPGo/POS
+cd C:/Proyectos/GO/POSGo2
 
-# Compilar el módulo POS como binario independiente
-go build -o pos-terminal.exe ./cmd/main.go
+# Compilar el POS como binario independiente
+go build -o pos-terminal.exe .
 
 # O usar go run para desarrollo
-go run ./cmd/main.go
+go run .
 ```
 
 ### 4.3 Primera ejecución
 
-1. **Generar archivo .env** desde el panel de administración o manualmente
-2. **Configurar variables de entorno** (ver sección 5)
+1. **Generar archivo `.env`** desde ERPGo2 → **Conectar cajas** → «Añadir caja»
+2. Descargar el `.env` de esa caja y copiarlo junto al ejecutable del POS
 3. **Ejecutar el binario** por primera vez:
    - Crea la base SQLite automáticamente
    - Inicializa el esquema de tablas
-   - Valida conexión con el servidor central
+   - Valida la API key y el `terminal_id` contra ERPGo2
 
 ### 4.4 Registro del terminal
 
-Antes de operar, el terminal debe registrarse en el servidor central:
+La caja se registra en ERPGo2 antes de operar:
 
-1. En el panel de administración de ERPGo: **Configuración → POS → Terminales**
-2. Crear nueva terminal → genera API key automáticamente
-3. Asignar sucursal, caja registradora, impresora fiscal
-4. Copiar la API key al archivo `.env` del terminal
+1. Entrar como usuario maestro a ERPGo2 y abrir **Configuración → Conectar cajas** (`/pos/connect`; también sirve la URL directa `http://<servidor>:<puerto>/pos/connect`)
+2. Pulsar **Añadir caja**, indicar nombre, sucursal y `terminal_id` (o dejar el derivado del nombre)
+3. Descargar el `.env` generado: trae `POS_SERVER_URL`, `POS_API_KEY`, `POS_TERMINAL_ID`, `POS_BRANCH_ID`, etc.
+4. Copiar ese `.env` junto al ejecutable del POS y reiniciar
+5. La API key queda ligada a la caja: ERPGo2 rechaza con **403** cualquier petición cuyo `X-Terminal-ID` no coincida con el `terminal_id` de esa key
 
 ---
 
@@ -268,36 +269,37 @@ Valores por defecto (mínima prioridad)
 
 ### 6.1 Generación
 
-Las API keys se generan desde el panel de administración del servidor central:
+Las API keys se generan en ERPGo2, no en este POS. El usuario maestro entra a:
 
 ```
-Panel Admin → Configuración → POS → Terminales → [Nueva Terminal]
+ERPGo2 → Configuración → Conectar cajas → Añadir caja
 ```
 
-El sistema genera una key criptográficamente segura y la asocia a una sucursal.
+(o directamente a `/pos/connect` en el servidor ERPGo2). El asistente crea la caja, genera la key criptográficamente segura y descarga el `.env` listo para POSGo2. La key queda asociada a una sucursal y a un `terminal_id` concreto (`cash_registers.api_key_id`).
 
 ### 6.2 Estructura de una API Key
 
 ```
-erpgo_<base64_random_32_bytes>
+erpgo-<48 hex>
 ```
 
-Ejemplo: `erpgo_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6`
+Ejemplo: `erpgo-a1b2c3d4e5f6...` (24 bytes aleatorios en hexadecimal).
 
 ### 6.3 Seguridad
 
-- Las API keys se almacenan con permisos `0600` (solo lectura del propietario)
-- Nunca se transmiten en URLs, solo en headers HTTP
-- El servidor valida la key en cada petición de sincronización
-- Se pueden revocar desde el panel de administración en cualquier momento
+- La key se guarda en el `.env` del terminal y no se versiona
+- POSGo2 la envía en `X-API-Key` y el terminal en `X-Terminal-ID` (nunca en la URL)
+- ERPGo2 valida en cada petición que la key esté activa y que el `terminal_id` corresponda a la caja vinculada; si no, responde **401** (key inválida/inactiva) o **403** (terminal ajeno)
+- Una key sin caja vinculada (creada por administración antes del asistente) se mantiene válida por compatibilidad
+- Para revocar el acceso, desactivar la key o eliminar/regenerar la caja en ERPGo2
 
 ### 6.4 Renovación
 
 Si una key se compromete:
 
-1. Panel Admin → POS → Terminales → [Terminal] → **Revocar key**
-2. Generar nueva key
-3. Actualizar `POS_API_KEY` en el archivo `.env` del terminal
+1. En ERPGo2 → **Conectar cajas**, crear una caja nueva (o desactivar la key anterior)
+2. Descargar el `.env` nuevo
+3. Reemplazar el `.env` del terminal
 4. Reiniciar el servicio POS
 
 ---
@@ -500,10 +502,13 @@ echo $POS_SERVER_URL
 
 **Verificar**:
 ```bash
-# 1. Conectividad con el servidor
-curl -I $POS_SERVER_URL/api/pos/products
+# 1. Conectividad e identidad de la caja (debe responder 200 con success=true)
+curl -s -H "X-API-Key: $POS_API_KEY" -H "X-Terminal-ID: $POS_TERMINAL_ID" \
+  "$POS_SERVER_URL/api/pos/ping"
 
-# 2. API key válida (no revocada)
+# 2. Si responde 401: key inactiva o inexistente. Si responde 403: el
+#    terminal_id no corresponde a la caja dueña de esa key.
+
 # 3. Cola de sincronización
 sqlite3 pos_terminal.db "SELECT * FROM sync_queue WHERE attempts > 0;"
 ```
@@ -541,7 +546,7 @@ sqlite3 pos_terminal.db "SELECT * FROM sync_queue WHERE attempts > 0;"
 
 | Aspecto | Implementación |
 |---------|---------------|
-| Autenticación | API key por terminal (header `Authorization`) |
+| Autenticación | API key + terminal vinculado (`X-API-Key` + `X-Terminal-ID`) |
 | Datos en tránsito | HTTPS recomendado para `POS_SERVER_URL` |
 | Datos en reposo | SQLite con permisos de archivo restringidos |
 | Logs | Sin datos sensibles (no se registran API keys) |
