@@ -269,13 +269,14 @@ Valores por defecto (mínima prioridad)
 
 ### 6.1 Generación
 
-Las API keys se generan en ERPGo2, no en este POS. El usuario maestro entra a:
+Las API keys se generan en ERPGo2, no en este POS. El usuario maestro tiene dos caminos equivalentes:
 
 ```
-ERPGo2 → Configuración → Conectar cajas → Añadir caja
+ERPGo2 → API → Claves de terminales POS (panel /api/panel)
+ERPGo2 → Configuración → Conectar cajas (/pos/connect)
 ```
 
-(o directamente a `/pos/connect` en el servidor ERPGo2). El asistente crea la caja, genera la key criptográficamente segura y descarga el `.env` listo para POSGo2. La key queda asociada a una sucursal y a un `terminal_id` concreto (`cash_registers.api_key_id`).
+En el panel de API se crea la caja/clave y se ofrece **Copiar .env** o **Descargar .env**; en Conectar cajas el asistente además configura impresora, balanza y descarga el `.env`. En ambos casos la key queda asociada a una sucursal y a un `terminal_id` concreto (`cash_registers.api_key_id`).
 
 ### 6.2 Estructura de una API Key
 
